@@ -4,9 +4,17 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [lints]
 workspace = true
+
+# Re-executes the library the way `cachette __daemon` and `cachette __run-job` do, so the
+# integration tests can run real daemons and guardians without depending on `cachette-cli`.
+[[bin]]
+name = "cachette-exec-testbin"
+path = "src/bin/cachette-exec-testbin.rs"
+doc = false
 
 [dependencies]
 blake3.workspace = true
@@ -18,7 +26,6 @@ serde.workspace = true
 serde_json.workspace = true
 tar.workspace = true
 thiserror.workspace = true
-toml.workspace = true
 tracing.workspace = true
 ureq.workspace = true
 uuid.workspace = true
@@ -26,3 +33,4 @@ zstd.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+toml.workspace = true

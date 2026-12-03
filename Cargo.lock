@@ -355,13 +355,11 @@ dependencies = [
  "cachette-store",
  "futures-util",
  "http",
- "http-body-util",
  "httpdate",
  "hyper",
  "hyper-util",
  "metrics",
  "metrics-exporter-prometheus",
- "percent-encoding",
  "rcgen",
  "ring",
  "rustls-pki-types",
@@ -371,12 +369,8 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-rustls",
- "tokio-util",
- "tower",
- "tower-http",
  "tracing",
  "ureq",
- "uuid",
 ]
 
 [[package]]
@@ -387,7 +381,7 @@ dependencies = [
  "bytes",
  "cachette-core",
  "futures-util",
- "proptest",
+ "ring",
  "rusqlite",
  "rustix",
  "serde",
@@ -397,6 +391,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -2080,23 +2075,6 @@ dependencies = [
  "futures-util",
  "pin-project-lite",
  "sync_wrapper",
- "tokio",
- "tower-layer",
- "tower-service",
-]
-
-[[package]]
-name = "tower-http"
-version = "0.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "08a05a66a4fdd61cbbe0a1d755ffe0ca6aba159dd4820936a0ff8a8278245b9c"
-dependencies = [
- "bitflags",
- "bytes",
- "http",
- "http-body",
- "percent-encoding",
- "pin-project-lite",
  "tokio",
  "tower-layer",
  "tower-service",
