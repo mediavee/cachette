@@ -255,6 +255,21 @@ impl OidcPolicy {
             issuer: default_issuer(),
         }
     }
+
+    /// Checks the policy requirements shared by the server and claims evaluator.
+    pub fn validate(&self) -> Result<(), CoreError> {
+        if self.audience.is_empty() {
+            return Err(CoreError::OidcRejected {
+                reason: "policy has no audience",
+            });
+        }
+        if !self.require_protected_ref {
+            return Err(CoreError::OidcRejected {
+                reason: "policy must require a protected ref",
+            });
+        }
+        Ok(())
+    }
 }
 
 /// The claims of a GitHub Actions OIDC token that matter for tier assignment.
@@ -327,19 +342,14 @@ fn de_flag<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error>
 
 /// Decides the tier a verified OIDC token earns.
 ///
-/// Errors when the policy has no audience or the token's `iss` or `aud` does not match. Past that
-/// gate, `Blessed` requires all of: allowlisted repository id, protected ref (when the policy asks
-/// for it), an event in `allowed_events`. `pull_request_target` is `Swarm` even if a policy lists
-/// it. Everything else is `Swarm`.
+/// Errors when the policy is invalid or the token's `iss` or `aud` does not match. Past that
+/// gate, `Blessed` requires an allowlisted repository id, a protected ref and an allowed event.
+/// `pull_request_target` always gets `Swarm`.
 pub fn evaluate_oidc_claims(
     claims: &OidcClaims,
     policy: &OidcPolicy,
 ) -> Result<TrustTier, CoreError> {
-    if policy.audience.is_empty() {
-        return Err(CoreError::OidcRejected {
-            reason: "policy has no audience",
-        });
-    }
+    policy.validate()?;
     if claims.iss != policy.issuer {
         return Err(CoreError::OidcRejected {
             reason: "issuer mismatch",
@@ -352,10 +362,9 @@ pub fn evaluate_oidc_claims(
     }
     let repository_allowed =
         !claims.repository_id.is_empty() && policy.repository_ids.contains(&claims.repository_id);
-    let ref_ok = claims.ref_protected || !policy.require_protected_ref;
     let event_ok = claims.event_name != PULL_REQUEST_TARGET
         && policy.allowed_events.contains(&claims.event_name);
-    if repository_allowed && ref_ok && event_ok {
+    if repository_allowed && claims.ref_protected && event_ok {
         Ok(TrustTier::Blessed)
     } else {
         Ok(TrustTier::Swarm)
@@ -467,6 +476,14 @@ mod tests {
     }
 
     #[test]
+    fn policy_cannot_disable_protected_refs() {
+        let mut policy = policy();
+        policy.require_protected_ref = false;
+        assert!(policy.validate().is_err());
+        assert!(evaluate_oidc_claims(&claims(), &policy).is_err());
+    }
+
+    #[test]
     fn push_on_protected_ref_of_allowlisted_repo_is_blessed() {
         assert_eq!(
             evaluate_oidc_claims(&claims(), &policy()).unwrap(),
@@ -559,12 +576,10 @@ mod tests {
         fn pull_request_target_never_yields_blessed(
             repository_id in "[0-9]{1,6}",
             ref_protected in any::<bool>(),
-            require_protected_ref in any::<bool>(),
             listed in any::<bool>(),
         ) {
             let mut policy = policy();
             policy.repository_ids = vec![repository_id.clone()];
-            policy.require_protected_ref = require_protected_ref;
             if listed {
                 policy.allowed_events.push("pull_request_target".to_owned());
             }

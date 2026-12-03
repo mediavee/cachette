@@ -2,17 +2,18 @@ use std::io::{self, ErrorKind};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use axum::Router;
 use axum::body::Body;
 use axum::extract::{Path, Request, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
+use axum::{Json, Router};
 use cachette_core::auth::TrustTier;
 use cachette_core::key::{CacheKey, CacheProtocol, ContentHash};
 use cachette_store::{EntryMeta, GetStream, ObjectMeta, PutRequest, PutResult, StoreError};
 use futures_util::{StreamExt, stream};
 use http::header::{ALLOW, CONTENT_LENGTH, CONTENT_TYPE, ETAG, EXPECT, LAST_MODIFIED};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use serde_json::json;
 use tokio::time::{self, Instant};
 
 use crate::auth::Identity;
@@ -96,7 +97,10 @@ pub(super) async fn blob(
         Method::PUT => {
             let (mut response, tier) = match upload(&app, &identity, protocol, &key, request).await
             {
-                Ok(put) => (StatusCode::CREATED.into_response(), Some(put.tier)),
+                Ok(put) => (
+                    upload_response(protocol, StatusCode::CREATED),
+                    Some(put.tier),
+                ),
                 Err(HttpError::Store(StoreError::AlreadyExists)) => {
                     let tier = app
                         .store
@@ -105,7 +109,7 @@ pub(super) async fn blob(
                         .ok()
                         .map(|(_, tier)| tier)
                         .or_else(|| identity.role.write_tier());
-                    (StatusCode::OK.into_response(), tier)
+                    (upload_response(protocol, StatusCode::OK), tier)
                 }
                 Err(error) => (error.into_response(), identity.role.write_tier()),
             };
@@ -132,6 +136,14 @@ pub(super) async fn blob(
             )
         }
         _ => Ok((StatusCode::METHOD_NOT_ALLOWED, [(ALLOW, "GET, HEAD, PUT")]).into_response()),
+    }
+}
+
+fn upload_response(protocol: CacheProtocol, status: StatusCode) -> Response {
+    if protocol == CacheProtocol::Turbo {
+        Json(json!({"urls": []})).into_response()
+    } else {
+        status.into_response()
     }
 }
 

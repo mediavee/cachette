@@ -264,7 +264,7 @@ fn path_components(path: &str) -> Result<Vec<&str>, CoreError> {
             "" | "." => {}
             ".." => return Err(reject("contains '..'")),
             // Case-insensitive: on APFS and NTFS `.GIT` is the repository metadata too.
-            _ if segment.eq_ignore_ascii_case(".git") => {
+            _ if segment.to_lowercase() == ".git" => {
                 return Err(reject("is or lies under .git"));
             }
             _ => components.push(segment),
@@ -286,7 +286,7 @@ fn has_glob_meta(component: &str) -> bool {
 }
 
 fn lowercase_all(components: &[&str]) -> Vec<String> {
-    components.iter().map(|c| c.to_ascii_lowercase()).collect()
+    components.iter().map(|c| c.to_lowercase()).collect()
 }
 
 /// Checks the `outputs` roots of a task against its `inputs` (paths or globs).
@@ -294,7 +294,7 @@ fn lowercase_all(components: &[&str]) -> Vec<String> {
 /// Each output must pass [`validate_rel_path`], must not be the worktree root, and must neither
 /// contain, lie under nor equal another output or an input. For a glob input, only the literal
 /// directory prefix before the first wildcard counts, so `**/*.rs` (empty prefix) conflicts with
-/// every output: write `src/**/*.rs` instead. Comparison ignores ASCII case, as macOS volumes do.
+/// every output: write `src/**/*.rs` instead. Comparison ignores Unicode case, as macOS volumes do.
 pub fn validate_output_roots(outputs: &[String], inputs: &[String]) -> Result<(), CoreError> {
     let mut output_parts = Vec::with_capacity(outputs.len());
     for output in outputs {
@@ -482,6 +482,13 @@ mod tests {
                 "{bad:?} overlaps an input"
             );
         }
+    }
+
+    #[test]
+    fn unicode_case_conflicts_between_worktree_paths() {
+        assert!(validate_output_roots(&strings(&["État/out"]), &strings(&["état/**"])).is_err());
+        assert!(validate_output_roots(&strings(&["État", "état/out"]), &[]).is_err());
+        assert!(validate_rel_path("src/.GiT/config").is_err());
     }
 
     #[test]

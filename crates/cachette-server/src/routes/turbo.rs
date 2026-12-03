@@ -24,7 +24,7 @@ struct Batch {
 #[serde(rename_all = "camelCase")]
 struct Artifact {
     size: u64,
-    task_duration_ms: Option<u64>,
+    task_duration_ms: u64,
     tag: Option<String>,
 }
 
@@ -65,7 +65,7 @@ async fn batch(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
     Json(batch): Json<Batch>,
-) -> Result<Json<BTreeMap<String, Artifact>>, HttpError> {
+) -> Result<Json<BTreeMap<String, Option<Artifact>>>, HttpError> {
     let identity = app.auth.authenticate(&headers)?;
     if batch.hashes.len() > MAX_BATCH {
         return Err(HttpError::BadRequest("too many artifact hashes"));
@@ -74,24 +74,20 @@ async fn batch(
     for hash in batch.hashes {
         let key =
             CacheKey::new(&hash).map_err(|_| HttpError::BadRequest("invalid artifact key"))?;
-        match app
+        let artifact = match app
             .store
             .head(&identity.tenant, identity.role, CacheProtocol::Turbo, &key)
             .await
         {
-            Ok((meta, _)) => {
-                artifacts.insert(
-                    hash,
-                    Artifact {
-                        size: meta.size,
-                        task_duration_ms: meta.object.artifact_duration_ms,
-                        tag: meta.object.artifact_tag,
-                    },
-                );
-            }
-            Err(StoreError::NotFound) => {}
+            Ok((meta, _)) => Some(Artifact {
+                size: meta.size,
+                task_duration_ms: meta.object.artifact_duration_ms.unwrap_or_default(),
+                tag: meta.object.artifact_tag,
+            }),
+            Err(StoreError::NotFound) => None,
             Err(error) => return Err(error.into()),
-        }
+        };
+        artifacts.insert(hash, artifact);
     }
     Ok(Json(artifacts))
 }

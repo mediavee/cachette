@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod integration {
     use std::fs;
+    use std::io::ErrorKind;
     use std::net::{Ipv4Addr, SocketAddr};
     use std::process::Command;
     use std::sync::Arc;
@@ -12,9 +13,11 @@ mod integration {
     use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
     use cachette_core::action::ActionVerdict;
     use cachette_core::auth::{AuthorId, OidcPolicy, Role, TenantId, TrustTier};
-    use cachette_core::key::ContentHash;
-    use cachette_core::protocol::{ClaimResponse, OidcExchangeResponse};
-    use cachette_server::{RunningServer, ServerConfig, ServerHandle, TlsConfig, TokenConfig};
+    use cachette_core::key::{CacheKey, CacheProtocol, ContentHash};
+    use cachette_core::protocol::{ClaimResponse, CompleteRequest, OidcExchangeResponse};
+    use cachette_server::{
+        RunningServer, ServerConfig, ServerError, ServerHandle, TlsConfig, TokenConfig,
+    };
     use cachette_store::{Durability, StoreConfig};
     use http::{HeaderMap, Method, Request, StatusCode};
     use ring::rand::SystemRandom;
@@ -25,7 +28,8 @@ mod integration {
     use tempfile::TempDir;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
-    use tokio::{task, time};
+    use tokio::task::{self, JoinHandle};
+    use tokio::time;
     use ureq::Agent;
     use ureq::tls::{Certificate, RootCerts, TlsConfig as ClientTls};
 
@@ -360,13 +364,16 @@ mod integration {
             ("x-artifact-tag", "signed-tag"),
             ("x-artifact-duration", "23"),
         ];
-        assert_eq!(
-            client
+        for _ in 0..2 {
+            let uploaded = client
                 .call("PUT", path, Some(SWARM), b"cache", &headers)
-                .await
-                .status,
-            201
-        );
+                .await;
+            assert_eq!(uploaded.status, 200);
+            assert_eq!(uploaded.json(), json!({"urls":[]}));
+        }
+        let no_metadata = client.put("/v8/artifacts/plain", SWARM, b"raw").await;
+        assert_eq!(no_metadata.status, 200);
+        assert_eq!(no_metadata.json(), json!({"urls":[]}));
         for method in ["HEAD", "GET"] {
             let reply = client.call(method, path, Some(SWARM), &[], &[]).await;
             assert_eq!(reply.status, 200);
@@ -387,12 +394,16 @@ mod integration {
                 "POST",
                 "/v8/artifacts",
                 Some(SWARM),
-                &json!({"hashes":["turbo-key", "unknown"]}),
+                &json!({"hashes":["turbo-key", "plain", "unknown"]}),
             )
             .await;
         assert_eq!(
             batch.json(),
-            json!({"turbo-key":{"size":5,"taskDurationMs":23,"tag":"signed-tag"}})
+            json!({
+                "turbo-key":{"size":5,"taskDurationMs":23,"tag":"signed-tag"},
+                "plain":{"size":3,"taskDurationMs":0,"tag":null},
+                "unknown":null
+            })
         );
         assert_eq!(
             client
@@ -467,6 +478,172 @@ mod integration {
         }
     }
 
+    fn completion(key: ContentHash, claim: &Value, verdict: ActionVerdict) -> Value {
+        serde_json::to_value(CompleteRequest {
+            action_key: key,
+            attempt_id: claim["attempt_id"].as_u64().unwrap(),
+            lease_token: claim["lease_token"].as_str().unwrap().to_owned(),
+            verdict,
+        })
+        .unwrap()
+    }
+
+    async fn put_claim_outputs(
+        client: &Client,
+        key: ContentHash,
+        credential: &str,
+        claim: &Value,
+        data: &[u8],
+    ) -> Reply {
+        client
+            .call(
+                "PUT",
+                &format!("/api/v1/actions/{key}/outputs"),
+                Some(credential),
+                data,
+                &[
+                    ("x-cachette-attempt-id", &claim["attempt_id"].to_string()),
+                    (
+                        "x-cachette-lease-token",
+                        claim["lease_token"].as_str().unwrap(),
+                    ),
+                ],
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn claim_of_new_generation_fences_previous_leader() {
+        let fx = Fixture::new();
+        let (server, client) = fx.start().await;
+        let key = ContentHash::of(b"same-action");
+        let claim = |generation, host| {
+            json!({
+                "action_key": key, "host_id": host, "task_name": "test", "lease_secs": 60,
+                "lineage": {"repo":"repo", "lineage":"pr-1", "task":"test", "generation":generation, "protected_ref":false}
+            })
+        };
+        let path = "/api/v1/exec/claim";
+        let first = client
+            .json("POST", path, Some(SWARM), &claim(1, "first"))
+            .await
+            .json();
+        assert_eq!(first["status"], "granted");
+        let next = client
+            .json("POST", path, Some(SWARM), &claim(2, "next"))
+            .await
+            .json();
+        assert_eq!(next["status"], "granted");
+        assert_ne!(first["attempt_id"], next["attempt_id"]);
+        for (host, grant, status) in [("first", first, 409), ("next", next, 200)] {
+            let done = completion(key, &grant, verdict(key, host, None));
+            let reply = client
+                .json("POST", "/api/v1/exec/complete", Some(SWARM), &done)
+                .await;
+            assert_eq!(reply.status, status);
+        }
+        server.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn swarm_build_repairs_a_verdict_after_its_outputs_are_evicted() {
+        let mut fx = Fixture::new();
+        fx.config.store.swarm_max_size = 5_000;
+        let (server, client) = fx.start().await;
+        let key = ContentHash::of(b"orphan");
+        let outputs = format!("/api/v1/actions/{key}/outputs");
+        let verdict_path = format!("/api/v1/actions/{key}/verdict");
+        let old_archive = vec![6; 3_500];
+        let new_archive = b"new outputs";
+        let claim =
+            json!({"action_key": key, "host_id":"leader", "task_name":"build", "lease_secs":60});
+        let claim_path = "/api/v1/exec/claim";
+        let done_path = "/api/v1/exec/complete";
+        let first = client
+            .json("POST", claim_path, Some(SWARM), &claim)
+            .await
+            .json();
+        assert_eq!(first["status"], "granted");
+        assert_eq!(
+            put_claim_outputs(&client, key, SWARM, &first, &old_archive)
+                .await
+                .status,
+            201
+        );
+        let old = verdict(key, "leader", Some(ContentHash::of(&old_archive)));
+        assert_eq!(
+            client
+                .json(
+                    "POST",
+                    done_path,
+                    Some(SWARM),
+                    &completion(key, &first, old)
+                )
+                .await
+                .status,
+            200
+        );
+
+        assert_eq!(
+            client
+                .put("/gradle/pressure", SWARM, &[2; 2_000])
+                .await
+                .status,
+            201
+        );
+        let on_disk = |raw: &str| {
+            let hash = CacheKey::new(raw)
+                .unwrap()
+                .storage_hash(CacheProtocol::Action);
+            fx.config
+                .store
+                .data_dir
+                .join("tenants/a/swarm")
+                .join(hash.shard())
+                .join(hash.to_hex())
+        };
+        let old_outputs = on_disk(&format!("outputs/{key}/{}", first["attempt_id"]));
+        let stored_verdict = on_disk(&format!("verdict/{key}"));
+        assert!(!old_outputs.exists());
+        assert!(stored_verdict.exists());
+        assert_eq!(client.get(&verdict_path, Some(SWARM)).await.status, 404);
+
+        let next = client
+            .json("POST", claim_path, Some(SWARM), &claim)
+            .await
+            .json();
+        assert_eq!(next["status"], "granted");
+        assert_eq!(
+            put_claim_outputs(&client, key, SWARM, &next, new_archive)
+                .await
+                .status,
+            201
+        );
+        assert!(
+            stored_verdict.exists(),
+            "repair must replace the old verdict"
+        );
+        let new = verdict(key, "leader", Some(ContentHash::of(new_archive)));
+        assert_eq!(
+            client
+                .json(
+                    "POST",
+                    done_path,
+                    Some(SWARM),
+                    &completion(key, &next, new.clone())
+                )
+                .await
+                .status,
+            200
+        );
+        assert_eq!(
+            client.get(&verdict_path, Some(SWARM)).await.json(),
+            json!(new)
+        );
+        assert_eq!(client.get(&outputs, Some(SWARM)).await.body, new_archive);
+        server.shutdown().await.unwrap();
+    }
+
     #[tokio::test]
     async fn action_leases_fence_old_leaders_and_publish_matching_outputs() {
         let fx = Fixture::new();
@@ -487,6 +664,7 @@ mod integration {
         assert_eq!(busy["status"], "busy");
         assert_eq!(busy["attempt_id"], first["attempt_id"]);
         assert_eq!(busy["holder_host_id"], "first");
+        assert_eq!(busy.get("lease_token"), None);
         time::sleep(Duration::from_millis(1_050)).await;
         let next = client
             .json("POST", claim_path, Some(BLESSED), &claim("next", 10))
@@ -494,7 +672,8 @@ mod integration {
             .json();
         let id = next["attempt_id"].as_u64().unwrap();
         assert!(id > first["attempt_id"].as_u64().unwrap());
-        let stale = json!({"action_key":key,"attempt_id":first["attempt_id"],"verdict":verdict(key, "first", None)});
+        assert_ne!(first["lease_token"], next["lease_token"]);
+        let stale = completion(key, &first, verdict(key, "first", None));
         assert_eq!(
             client
                 .json("POST", complete_path, Some(BLESSED), &stale)
@@ -506,7 +685,7 @@ mod integration {
         let verdict_path = format!("/api/v1/actions/{key}/verdict");
         assert_eq!(client.put(&outputs, BLESSED, b"bypass").await.status, 409);
         let expected = verdict(key, "next", Some(ContentHash::of(b"archive")));
-        let done = json!({"action_key":key,"attempt_id":id,"verdict":expected});
+        let done = completion(key, &next, expected.clone());
         assert_eq!(
             client
                 .json("POST", complete_path, Some(BLESSED), &done)
@@ -521,16 +700,8 @@ mod integration {
                 .status,
             409
         );
-        let id_text = id.to_string();
         assert_eq!(
-            client
-                .call(
-                    "PUT",
-                    &outputs,
-                    Some(BLESSED),
-                    b"archive",
-                    &[("x-cachette-attempt-id", &id_text)]
-                )
+            put_claim_outputs(&client, key, BLESSED, &next, b"archive")
                 .await
                 .status,
             201
@@ -640,7 +811,7 @@ mod integration {
             last.json(),
             json!({"removed_subscriptions":1,"invalidated_attempts":1})
         );
-        let complete = json!({"action_key":key,"attempt_id":a["attempt_id"],"verdict":verdict(key,"leader",None)});
+        let complete = completion(key, &a, verdict(key, "leader", None));
         assert_eq!(
             client
                 .json("POST", "/api/v1/exec/complete", Some(SWARM), &complete)
@@ -663,16 +834,8 @@ mod integration {
         let fx = Fixture::new();
         let (server, client) = fx.start().await;
         let key = ContentHash::of(b"direct");
-        let data = b"outputs";
         let path = format!("/api/v1/actions/{key}/verdict");
-        let expected = json!(verdict(key, "local", Some(ContentHash::of(data))));
-        assert_eq!(
-            client
-                .put(&format!("/api/v1/actions/{key}/outputs"), SWARM, data)
-                .await
-                .status,
-            201
-        );
+        let expected = json!(verdict(key, "local", None));
         assert_eq!(
             client
                 .json("PUT", &path, Some(SWARM), &expected)
@@ -714,9 +877,67 @@ mod integration {
                 .json("POST", "/api/v1/admin/purge", Some(ADMIN), &purge)
                 .await
                 .json()["removed_entries"],
-            2
+            1
         );
         assert_eq!(client.get(&path, Some(SWARM)).await.status, 404);
+        server.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn flakes_are_isolated_by_write_tier_and_paginated_after_filtering() {
+        let fx = Fixture::new();
+        let (server, client) = fx.start().await;
+        let path = "/api/v1/flakes";
+        let key = ContentHash::of(b"flake");
+        let event = |task_name, host_id| {
+            json!({
+                "action_key": key, "task_name":task_name, "host_id":host_id, "observed_at_epoch_s":1,
+                "first_exit_code":0, "second_exit_code":1
+            })
+        };
+        for (token, task_name, host_id) in [
+            (SWARM, "a", "branch"),
+            (BLESSED, "a", "ci"),
+            (SWARM, "b", "branch"),
+            (BLESSED, "c", "ci"),
+        ] {
+            assert_eq!(
+                client
+                    .json("POST", path, Some(token), &event(task_name, host_id))
+                    .await
+                    .status,
+                202
+            );
+        }
+        assert_eq!(
+            client
+                .json("POST", path, Some(READER), &event("a", "reader"))
+                .await
+                .status,
+            403
+        );
+        let trusted = client.get(path, Some(BLESSED)).await.json();
+        let rows = trusted.as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["tier"], "blessed");
+        assert_eq!(rows[0]["count"], 1);
+        assert_eq!(rows[0]["last_detail"]["host_id"], "ci");
+        assert_eq!(rows[1]["task_name"], "c");
+
+        let page = client
+            .get("/api/v1/flakes?limit=1&offset=1", Some(BLESSED))
+            .await
+            .json();
+        assert_eq!(page, json!([rows[1]]));
+        let page = client
+            .get("/api/v1/flakes?limit=1&offset=1", Some(SWARM))
+            .await
+            .json();
+        let rows = page.as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["task_name"], "a");
+        assert_eq!(rows[0]["tier"], "swarm");
+        assert_eq!(rows[0]["last_detail"]["host_id"], "branch");
         server.shutdown().await.unwrap();
     }
 
@@ -736,9 +957,8 @@ mod integration {
         format!("{message}.{sig}")
     }
 
-    #[tokio::test]
-    async fn oidc_fetches_real_rsa_jwks_and_checks_protected_ref_audience_signature_and_times() {
-        let fx = Fixture::new();
+    async fn oidc_fixture() -> (Fixture, RsaKeyPair, JoinHandle<()>, Value) {
+        let mut fx = Fixture::new();
         let private = fx.dir.path().join("test-rsa.pem");
         let generated = Command::new("openssl")
             .args([
@@ -779,20 +999,37 @@ mod integration {
         let published = Router::new().route("/jwks", get(move || async { Json(jwks) }));
         let jwks_server =
             task::spawn(async move { axum::serve(listener, published).await.unwrap() });
-        let mut fx = fx;
         let mut policy = OidcPolicy::new(vec!["42".to_owned()], "cachette-test");
         policy.issuer.clone_from(&issuer);
         policy.jwks_url = format!("{issuer}/jwks");
         policy.allowed_events.push("pull_request_target".to_owned());
-        policy.require_protected_ref = false;
         fx.config.oidc = Some(policy);
-        let (server, client) = fx.start().await;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs();
         let push = json!({"iss":issuer,"aud":"cachette-test","repository_id":"42","ref_protected":"true",
         "event_name":"push","ref":"refs/heads/main","exp":now+120,"nbf":now-1});
+        (fx, key, jwks_server, push)
+    }
+
+    #[tokio::test]
+    async fn oidc_rejects_optional_protection_at_startup() {
+        let mut fx = Fixture::new();
+        let mut policy = OidcPolicy::new(vec!["42".to_owned()], "cachette-test");
+        policy.require_protected_ref = false;
+        fx.config.oidc = Some(policy);
+        assert!(matches!(
+            ServerHandle::start(fx.config).await,
+            Err(ServerError::Config("invalid OIDC policy"))
+        ));
+    }
+
+    #[tokio::test]
+    async fn oidc_fetches_real_rsa_jwks_and_checks_protected_ref_audience_signature_and_times() {
+        let (fx, key, jwks_server, push) = oidc_fixture().await;
+        let (server, client) = fx.start().await;
+        let expiry = push["exp"].as_u64().unwrap();
         let exchange = |jwt| json!({"id_token":jwt});
         let path = "/api/v1/auth/oidc";
         let ok = client
@@ -839,8 +1076,8 @@ mod integration {
         for (field, invalid) in [
             ("aud", json!("wrong")),
             ("iss", json!("wrong")),
-            ("nbf", json!(now + 120)),
-            ("exp", json!(now - 1)),
+            ("nbf", json!(expiry)),
+            ("exp", json!(1)),
         ] {
             let mut claims = push.clone();
             claims[field] = invalid;
@@ -867,6 +1104,99 @@ mod integration {
     }
 
     #[tokio::test]
+    async fn oidc_busy_client_cannot_write_with_the_leaders_public_attempt() {
+        let (fx, key, jwks_server, push) = oidc_fixture().await;
+        let (server, client) = fx.start().await;
+        let login = json!({"id_token":signed_jwt(&key, &push)});
+        let exchange = async || {
+            let response = client.json("POST", "/api/v1/auth/oidc", None, &login).await;
+            assert_eq!(response.status, 200);
+            let session: OidcExchangeResponse = serde_json::from_slice(&response.body).unwrap();
+            assert_eq!(session.tier, TrustTier::Blessed);
+            session.token
+        };
+        let leader = &exchange().await;
+        let other = &exchange().await;
+        assert_ne!(
+            ContentHash::of(leader.as_bytes()),
+            ContentHash::of(other.as_bytes())
+        );
+
+        let action = ContentHash::of(b"oidc-action");
+        let claim =
+            |host| json!({"action_key":action,"host_id":host,"task_name":"build","lease_secs":60});
+        let granted = client
+            .json("POST", "/api/v1/exec/claim", Some(leader), &claim("leader"))
+            .await
+            .json();
+        let busy = client
+            .json("POST", "/api/v1/exec/claim", Some(other), &claim("other"))
+            .await
+            .json();
+        assert_eq!(granted["status"], "granted");
+        assert_eq!(busy["status"], "busy");
+        assert_eq!(busy["attempt_id"], granted["attempt_id"]);
+        assert_eq!(busy["holder_host_id"], "leader");
+        assert_eq!(busy.get("lease_token"), None);
+
+        let attempt = busy["attempt_id"].to_string();
+        let host = busy["holder_host_id"].as_str().unwrap();
+        let outputs_path = format!("/api/v1/actions/{action}/outputs");
+        let done_path = "/api/v1/exec/complete";
+        let archive = b"oidc outputs";
+        let valid = verdict(action, host, Some(ContentHash::of(archive)));
+        let failure = ActionVerdict {
+            exit_code: 1,
+            outputs_hash: None,
+            ..valid.clone()
+        };
+        let mut forged =
+            json!({"action_key":action, "attempt_id":busy["attempt_id"], "verdict":failure});
+        for supplied in [None, Some("bad-token")] {
+            let mut headers = vec![("x-cachette-attempt-id", attempt.as_str())];
+            if let Some(token) = supplied {
+                headers.push(("x-cachette-lease-token", token));
+                forged["lease_token"] = json!(token);
+            }
+            assert_eq!(
+                client
+                    .call("PUT", &outputs_path, Some(other), archive, &headers)
+                    .await
+                    .status,
+                409
+            );
+            assert_eq!(
+                client
+                    .json("POST", done_path, Some(other), &forged)
+                    .await
+                    .status,
+                409
+            );
+        }
+        assert_eq!(
+            put_claim_outputs(&client, action, leader, &granted, archive)
+                .await
+                .status,
+            201
+        );
+        assert_eq!(
+            client
+                .json(
+                    "POST",
+                    done_path,
+                    Some(leader),
+                    &completion(action, &granted, valid)
+                )
+                .await
+                .status,
+            200
+        );
+        assert_eq!(client.get(&outputs_path, Some(leader)).await.body, archive);
+        server.shutdown().await.unwrap();
+        jwks_server.abort();
+    }
+
+    #[tokio::test]
     async fn http_streams_large_objects_at_the_exact_payload_length() {
         let mut fx = Fixture::new();
         fx.config.store.max_object_size = 512 * 1024;
@@ -882,6 +1212,69 @@ mod integration {
         assert_eq!(
             ContentHash::of(&downloaded.body),
             ContentHash::of(&expected)
+        );
+        server.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn blocked_download_releases_connection_http_and_disk_permits() {
+        let mut fx = Fixture::new();
+        let size = 16 * 1024 * 1024;
+        fx.config.store.max_object_size = u64::try_from(size).unwrap();
+        fx.config.max_connections = 1;
+        fx.config.max_concurrent_transfers = 1;
+        fx.config.store.io_concurrency = 1;
+        let (server, client) = fx.start().await;
+        let path = "/gradle/blocked";
+        assert_eq!(
+            client
+                .call(
+                    "PUT",
+                    path,
+                    Some(BLESSED),
+                    &vec![7; size],
+                    &[("connection", "close")]
+                )
+                .await
+                .status,
+            201
+        );
+
+        server.shutdown().await.unwrap();
+        fx.config.request_timeout = Duration::from_secs(1);
+        let (server, client) = fx.start().await;
+        let mut conn = TcpStream::connect(server.local_addr()).await.unwrap();
+        let request = format!(
+            "GET {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {BLESSED}\r\n\r\n"
+        );
+        conn.write_all(request.as_bytes()).await.unwrap();
+        let mut headers = Vec::new();
+        time::timeout(Duration::from_secs(3), async {
+            while !headers.ends_with(b"\r\n\r\n") {
+                headers.push(conn.read_u8().await.unwrap());
+            }
+        })
+        .await
+        .unwrap();
+        assert!(headers.starts_with(b"HTTP/1.1 200"));
+        let head = time::timeout(
+            Duration::from_secs(4),
+            client.call("HEAD", path, Some(BLESSED), &[], &[("connection", "close")]),
+        )
+        .await
+        .expect("a new cache request must complete while the download client is still paused");
+        assert_eq!(head.status, 200, "disk and HTTP permits must be available");
+
+        let mut partial = Vec::new();
+        let result = time::timeout(Duration::from_secs(3), conn.read_to_end(&mut partial))
+            .await
+            .expect("blocked download must reach EOF");
+        assert!(
+            result.is_ok() || result.is_err_and(|error| error.kind() == ErrorKind::ConnectionReset)
+        );
+        assert!(
+            partial.len() < size,
+            "server kept transmitting after the deadline"
         );
         server.shutdown().await.unwrap();
     }

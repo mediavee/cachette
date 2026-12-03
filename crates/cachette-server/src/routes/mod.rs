@@ -119,7 +119,7 @@ impl IntoResponseParts for ResponseTier {
 struct BlobDownload;
 
 #[derive(Clone, Copy)]
-struct Deadline(Instant);
+pub(crate) struct Deadline(pub(crate) Instant);
 
 struct Transfer {
     _permit: OwnedSemaphorePermit,
@@ -190,10 +190,16 @@ async fn limits(State(app): State<Arc<App>>, mut request: Request, next: Next) -
         .app
         .metrics
         .request(protocol, tier, response.status(), start.elapsed());
-    let (parts, body) = response.into_parts();
+    let (mut parts, body) = response.into_parts();
+    if track {
+        parts.extensions.insert(Deadline(deadline));
+    }
     let body = stream::try_unfold(
         (body.into_data_stream(), transfer),
         move |(mut body, transfer)| async move {
+            if track && Instant::now() >= deadline {
+                return Err(response_timeout());
+            }
             match time::timeout_at(deadline, body.next()).await {
                 Ok(Some(Ok(bytes))) => {
                     if track {
@@ -203,14 +209,15 @@ async fn limits(State(app): State<Arc<App>>, mut request: Request, next: Next) -
                 }
                 Ok(Some(Err(error))) => Err(io::Error::other(error)),
                 Ok(None) => Ok(None),
-                Err(_) => Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "response timed out",
-                )),
+                Err(_) => Err(response_timeout()),
             }
         },
     );
     Response::from_parts(parts, Body::from_stream(body))
+}
+
+fn response_timeout() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "response timed out")
 }
 
 async fn health() -> impl IntoResponse {

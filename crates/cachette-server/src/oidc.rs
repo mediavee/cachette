@@ -76,8 +76,10 @@ struct Claims {
 
 impl Oidc {
     pub(crate) fn new(policy: OidcPolicy) -> Result<Self, ServerError> {
-        if policy.audience.is_empty()
-            || policy.issuer.is_empty()
+        policy
+            .validate()
+            .map_err(|_| ServerError::Config("invalid OIDC policy"))?;
+        if policy.issuer.is_empty()
             || policy.token_ttl_secs == 0
             || Instant::now()
                 .checked_add(Duration::from_secs(policy.token_ttl_secs))
@@ -147,11 +149,8 @@ impl Oidc {
         if claims.exp <= now || claims.nbf.is_some_and(|nbf| nbf > now) {
             return Err(HttpError::Unauthorized);
         }
-        let mut tier = evaluate_oidc_claims(&claims.oidc, &self.policy)
+        let tier = evaluate_oidc_claims(&claims.oidc, &self.policy)
             .map_err(|_| HttpError::Unauthorized)?;
-        if !claims.oidc.ref_protected {
-            tier = TrustTier::Swarm;
-        }
         let repository = &claims.oidc.repository_id;
         if repository.is_empty() || !repository.bytes().all(|byte| byte.is_ascii_digit()) {
             return Err(HttpError::Unauthorized);

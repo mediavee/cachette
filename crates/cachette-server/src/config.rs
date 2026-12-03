@@ -64,7 +64,7 @@ pub struct ServerConfig {
     pub max_concurrent_transfers: usize,
     /// Maximum Hyper HTTP/1 connection buffer size in bytes.
     pub http1_max_buf_size: usize,
-    /// Deadline for request handlers and transfer body reads.
+    /// Deadline for request handlers and streamed transfers.
     pub request_timeout: Duration,
 }
 

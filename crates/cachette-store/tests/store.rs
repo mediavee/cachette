@@ -276,6 +276,57 @@ mod integration {
     }
 
     #[tokio::test]
+    async fn failed_unlink_preserves_eviction_and_purge_accounting() {
+        let mut fx = Fixture::new();
+        fx.config.swarm_max_size = 4;
+        let store = fx.open().await;
+        let data = Bytes::from_static(b"1234");
+        fx.put(&store, Role::Swarm, "blocked", data.clone())
+            .await
+            .unwrap();
+        let path = fx.path(TrustTier::Swarm, "blocked");
+        let saved = path.with_extension("saved");
+        fs::rename(&path, &saved).unwrap();
+        fs::create_dir(&path).unwrap();
+
+        assert!(matches!(
+            store.purge_author(&fx.tenant, &fx.author).await,
+            Err(StoreError::Io(_))
+        ));
+        assert_eq!(
+            store
+                .tier_bytes(&fx.tenant, TrustTier::Swarm)
+                .await
+                .unwrap(),
+            4
+        );
+        assert!(matches!(
+            fx.put(&store, Role::Swarm, "new", data).await,
+            Err(StoreError::Io(_))
+        ));
+        assert_eq!(
+            store
+                .tier_bytes(&fx.tenant, TrustTier::Swarm)
+                .await
+                .unwrap(),
+            8
+        );
+        assert_eq!(store.eviction_count(TrustTier::Swarm), 0);
+
+        fs::remove_dir(&path).unwrap();
+        fs::rename(saved, &path).unwrap();
+        let result = store.purge_author(&fx.tenant, &fx.author).await.unwrap();
+        assert_eq!((result.removed_entries, result.freed_bytes), (2, 8));
+        assert_eq!(
+            store
+                .tier_bytes(&fx.tenant, TrustTier::Swarm)
+                .await
+                .unwrap(),
+            0
+        );
+    }
+
+    #[tokio::test]
     async fn crash_recovery_removes_temp_orphan_files_and_missing_rows() {
         let fx = Fixture::new();
         let store = fx.open().await;

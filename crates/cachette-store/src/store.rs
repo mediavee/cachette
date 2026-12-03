@@ -139,6 +139,7 @@ impl CacheStore {
             return Err(StoreError::InvalidInput("invalid storage limit"));
         }
         let dir = config.data_dir.clone();
+        let durability = config.durability;
         let (db, guard) = task::spawn_blocking(move || {
             fs::create_dir_all(&dir)?;
             let guard = OpenOptions::new()
@@ -147,7 +148,7 @@ impl CacheStore {
                 .truncate(false)
                 .open(dir.join("store.lock"))?;
             flock(&guard, FlockOperation::NonBlockingLockExclusive)?;
-            let db = Db::open(&dir.join("index.sqlite"))?;
+            let db = Db::open(&dir.join("index.sqlite"), durability)?;
             reconcile(&dir, &db)?;
             Ok::<_, StoreError>((Arc::new(db), guard))
         })
@@ -487,8 +488,7 @@ impl CacheStore {
             let _guard = self.0.stripes[stripe].lock().await;
             let store = self.clone();
             task::spawn_blocking(move || {
-                if store.0.db.evict(&victim, max)? {
-                    unlink(&entry_path(&store.0.config.data_dir, &victim.id))?;
+                if store.0.db.can_evict(&victim, max)? && store.unlink_indexed(&victim)? {
                     store.eviction_counter(tier).fetch_add(1, Ordering::Relaxed);
                 }
                 Ok::<_, StoreError>(())
@@ -545,11 +545,79 @@ impl CacheStore {
     }
 
     fn delete(&self, entry: &IndexedEntry) -> Result<bool, StoreError> {
-        if self.0.db.delete(entry)? {
-            unlink(&entry_path(&self.0.config.data_dir, &entry.id))?;
-            return Ok(true);
+        if self
+            .0
+            .db
+            .find(&entry.id)?
+            .is_some_and(|current| current.version == entry.version)
+        {
+            self.unlink_indexed(entry)
+        } else {
+            Ok(false)
         }
-        Ok(false)
+    }
+
+    fn unlink_indexed(&self, entry: &IndexedEntry) -> Result<bool, StoreError> {
+        unlink(&entry_path(&self.0.config.data_dir, &entry.id))?;
+        self.0.db.delete(entry)
+    }
+
+    /// Removes an unchanged swarm verdict whose referenced output is gone or no longer matches.
+    pub async fn remove_orphaned_verdict(
+        &self,
+        tenant: &TenantId,
+        verdict_key: &CacheKey,
+        verdict_hash: ContentHash,
+        outputs_key: &CacheKey,
+        outputs_hash: ContentHash,
+    ) -> Result<(), StoreError> {
+        let swarm_entry = |key: &CacheKey| {
+            EntryId::new(
+                tenant,
+                TrustTier::Swarm,
+                key.storage_hash(CacheProtocol::Action).to_hex(),
+            )
+        };
+        let verdict = swarm_entry(verdict_key);
+        let outputs = swarm_entry(outputs_key);
+        let [first, second] = {
+            let mut stripes = [stripe(&verdict)?, stripe(&outputs)?];
+            stripes.sort_unstable();
+            stripes
+        };
+        let permit = self.permit().await?;
+        let store = self.clone();
+        task::spawn(async move {
+            let _permit = permit;
+            let _first = store.0.stripes[first].lock().await;
+            let _second = if first == second {
+                None
+            } else {
+                Some(store.0.stripes[second].lock().await)
+            };
+            let worker = store.clone();
+            task::spawn_blocking(move || {
+                let Some(entry) = worker.0.db.find(&verdict)? else {
+                    return Ok(());
+                };
+                let dir = &worker.0.config.data_dir;
+                let Some(current) = file_footer(&entry_path(dir, &verdict))? else {
+                    return Ok(());
+                };
+                if current.version.to_string() == entry.version
+                    && current.meta.content_blake3 == verdict_hash
+                    && file_footer(&entry_path(dir, &outputs))?.is_none_or(|output| {
+                        expired(output.meta.expires_at)
+                            || output.meta.content_blake3 != outputs_hash
+                    })
+                {
+                    worker.unlink_indexed(&entry)?;
+                }
+                Ok(())
+            })
+            .await?
+        })
+        .await?
     }
 
     /// Bytes accounted for in a tenant's tier.
@@ -572,22 +640,30 @@ impl CacheStore {
         }
     }
 
-    /// Records a divergent verdict in the authenticated tenant.
+    /// Records a divergent verdict in the role's write tier.
     pub async fn record_flake(
         &self,
         tenant: &TenantId,
+        role: Role,
         event: FlakeEvent,
     ) -> Result<(), StoreError> {
+        let tier = role.write_tier().ok_or(StoreError::Forbidden)?;
         let db = Arc::clone(&self.0.db);
         let tenant = tenant.clone();
-        task::spawn_blocking(move || db.record_flake(&tenant, &event)).await?
+        task::spawn_blocking(move || db.record_flake(&tenant, tier, &event)).await?
     }
 
-    /// Lists the recorded flakes for a tenant.
-    pub async fn flakes(&self, tenant: &TenantId) -> Result<Vec<FlakeRecord>, StoreError> {
+    /// Lists a page of flakes visible to the role.
+    pub async fn flakes(
+        &self,
+        tenant: &TenantId,
+        role: Role,
+        limit: u32,
+        offset: u64,
+    ) -> Result<Vec<FlakeRecord>, StoreError> {
         let db = Arc::clone(&self.0.db);
         let tenant = tenant.clone();
-        task::spawn_blocking(move || db.flakes(&tenant)).await?
+        task::spawn_blocking(move || db.flakes(&tenant, role, limit.min(500), offset)).await?
     }
 
     async fn permit(&self) -> Result<OwnedSemaphorePermit, StoreError> {
@@ -748,6 +824,14 @@ fn stripe(id: &EntryId) -> Result<usize, StoreError> {
     ContentHash::from_hex(&id.hash)
         .map(|hash| usize::from(hash.as_bytes()[0]))
         .map_err(|_| StoreError::InvalidInput("invalid stored hash"))
+}
+
+fn file_footer(path: &Path) -> Result<Option<Footer>, StoreError> {
+    match File::open(path) {
+        Ok(file) => read_footer(&file, ReadMode::Metadata).map(|(footer, _)| Some(footer)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn unlink(path: &Path) -> Result<(), StoreError> {

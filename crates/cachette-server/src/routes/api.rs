@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{Path, Request, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -13,7 +13,7 @@ use cachette_core::protocol::{
     AdminPurgeRequest, AdminPurgeResponse, CompleteRequest, FlakeEvent, OidcExchangeRequest,
     OidcExchangeResponse, SupersedeApiRequest,
 };
-use cachette_store::{FlakeRecord, GetStream, ObjectMeta, PutRequest, StoreError};
+use cachette_store::{EntryMeta, FlakeRecord, GetStream, ObjectMeta, PutRequest, StoreError};
 use futures_util::stream;
 use http::{HeaderMap, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -21,11 +21,12 @@ use serde_json::{Value, json};
 use tokio::task;
 
 use crate::auth::Identity;
-use crate::coord::{ClaimAnswer, ClaimBody, SupersedeAnswer, WriteKind};
+use crate::coord::{ClaimAnswer, ClaimBody, SupersedeAnswer, WriteKind, WriteLease};
 use crate::routes::{App, HttpError, JSON_LIMIT, ResponseTier, blobs};
 
 const ACTION: CacheProtocol = CacheProtocol::Action;
 const ATTEMPT_HEADER: &str = "x-cachette-attempt-id";
+const LEASE_TOKEN_HEADER: &str = "x-cachette-lease-token";
 
 #[derive(Serialize, Deserialize)]
 struct StoredVerdict {
@@ -92,7 +93,11 @@ async fn complete(
     if request.verdict.action_key != request.action_key {
         return Err(HttpError::BadRequest("verdict action key mismatch"));
     }
-    write_verdict(app, identity, request.verdict, Some(request.attempt_id)).await
+    let lease = WriteLease {
+        attempt_id: request.attempt_id,
+        token: &request.lease_token,
+    };
+    write_verdict(app, identity, request.verdict, Some(lease)).await
 }
 
 async fn supersede(
@@ -126,20 +131,21 @@ async fn put_verdict(
     if verdict.action_key != key {
         return Err(HttpError::BadRequest("verdict action key mismatch"));
     }
-    write_verdict(app, identity, verdict, attempt(&headers)?).await
+    write_verdict(app, identity, verdict, write_lease(&headers)?).await
 }
 
 async fn write_verdict(
     app: Arc<App>,
     identity: Identity,
     verdict: ActionVerdict,
-    attempt: Option<u64>,
+    lease: Option<WriteLease<'_>>,
 ) -> Result<Response, HttpError> {
     let tier = identity.role.write_tier().ok_or(HttpError::Forbidden)?;
+    let attempt = lease.as_ref().map(|lease| lease.attempt_id);
     let guard = app.coord.begin_write(
         &identity,
         verdict.action_key,
-        attempt,
+        lease,
         Some(&verdict.produced_by_host),
         WriteKind::Verdict,
     )?;
@@ -173,6 +179,9 @@ async fn write_verdict(
                 key: &key,
                 content_length: length,
             };
+            if tier == TrustTier::Swarm {
+                remove_orphaned_verdict(&app, &identity, hash, &key).await?;
+            }
             app.store
                 .put_stream(
                     request,
@@ -205,7 +214,7 @@ async fn get_outputs(
 ) -> Result<Response, HttpError> {
     let identity = app.auth.authenticate(&headers)?;
     match read_verdict(&app, &identity, action).await {
-        Ok((record, tier)) => {
+        Ok((record, _, tier)) => {
             let expected = record.verdict.outputs_hash.ok_or(HttpError::NotFound)?;
             let key = outputs_key(action, record.output_attempt)?;
             let (stream, meta, output_tier) = app
@@ -230,13 +239,14 @@ async fn put_outputs(
     request: Request,
 ) -> Result<Response, HttpError> {
     let identity = app.auth.authenticate(request.headers())?;
-    let attempt = attempt(request.headers())?;
+    let lease = write_lease(request.headers())?.ok_or(HttpError::Conflict)?;
+    let attempt = lease.attempt_id;
     let guard = app
         .coord
-        .begin_write(&identity, action, attempt, None, WriteKind::Output)?;
+        .begin_write(&identity, action, Some(lease), None, WriteKind::Output)?;
     task::spawn(async move {
         let _guard = guard;
-        let key = outputs_key(action, attempt)?;
+        let key = outputs_key(action, Some(attempt))?;
         let result = blobs::upload(&app, &identity, ACTION, &key, request).await?;
         Ok((ResponseTier(result.tier), StatusCode::CREATED).into_response())
     })
@@ -248,9 +258,9 @@ async fn read_verdict(
     app: &App,
     identity: &Identity,
     action: ContentHash,
-) -> Result<(StoredVerdict, TrustTier), HttpError> {
+) -> Result<(StoredVerdict, EntryMeta, TrustTier), HttpError> {
     let key = verdict_key(action)?;
-    let (stream, _, tier) = match app
+    let (stream, meta, tier) = match app
         .store
         .open_get(&identity.tenant, identity.role, ACTION, &key)
         .await
@@ -267,7 +277,34 @@ async fn read_verdict(
     if record.verdict.action_key != action {
         return Err(HttpError::Internal);
     }
-    Ok((record, tier))
+    Ok((record, meta, tier))
+}
+
+async fn remove_orphaned_verdict(
+    app: &App,
+    identity: &Identity,
+    action: ContentHash,
+    key: &CacheKey,
+) -> Result<(), HttpError> {
+    match read_verdict(app, identity, action).await {
+        Ok((record, meta, TrustTier::Swarm)) => {
+            if let Some(expected) = record.verdict.outputs_hash {
+                let outputs = outputs_key(action, record.output_attempt)?;
+                app.store
+                    .remove_orphaned_verdict(
+                        &identity.tenant,
+                        key,
+                        meta.content_blake3,
+                        &outputs,
+                        expected,
+                    )
+                    .await?;
+            }
+        }
+        Ok(_) | Err(HttpError::NotFound) => {}
+        Err(error) => return Err(error),
+    }
+    Ok(())
 }
 
 async fn available_verdict(
@@ -275,7 +312,7 @@ async fn available_verdict(
     identity: &Identity,
     action: ContentHash,
 ) -> Result<(StoredVerdict, TrustTier), HttpError> {
-    let (record, tier) = read_verdict(app, identity, action).await?;
+    let (record, _, tier) = read_verdict(app, identity, action).await?;
     check_outputs(app, identity, &record, tier).await?;
     Ok((record, tier))
 }
@@ -316,25 +353,51 @@ fn outputs_key(action: ContentHash, attempt: Option<u64>) -> Result<CacheKey, Ht
     CacheKey::new(&key).map_err(|_| HttpError::Internal)
 }
 
-fn attempt(headers: &HeaderMap) -> Result<Option<u64>, HttpError> {
-    headers
-        .get(ATTEMPT_HEADER)
-        .map(|value| {
-            value
+fn write_lease(headers: &HeaderMap) -> Result<Option<WriteLease<'_>>, HttpError> {
+    match (headers.get(ATTEMPT_HEADER), headers.get(LEASE_TOKEN_HEADER)) {
+        (None, None) => Ok(None),
+        (Some(attempt), Some(token)) => {
+            let attempt_id = attempt
                 .to_str()
                 .ok()
-                .and_then(|value| value.parse::<u64>().ok())
-                .ok_or(HttpError::BadRequest("invalid attempt id"))
-        })
-        .transpose()
+                .and_then(|value| value.parse().ok())
+                .ok_or(HttpError::BadRequest("invalid attempt id"))?;
+            let token = token
+                .to_str()
+                .map_err(|_| HttpError::BadRequest("invalid lease token"))?;
+            Ok(Some(WriteLease { attempt_id, token }))
+        }
+        _ => Err(HttpError::Conflict),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct FlakePage {
+    limit: u32,
+    offset: u64,
+}
+
+impl Default for FlakePage {
+    fn default() -> Self {
+        Self {
+            limit: 100,
+            offset: 0,
+        }
+    }
 }
 
 async fn get_flakes(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
+    Query(page): Query<FlakePage>,
 ) -> Result<Json<Vec<FlakeRecord>>, HttpError> {
     let identity = app.auth.authenticate(&headers)?;
-    Ok(Json(app.store.flakes(&identity.tenant).await?))
+    Ok(Json(
+        app.store
+            .flakes(&identity.tenant, identity.role, page.limit, page.offset)
+            .await?,
+    ))
 }
 
 async fn post_flake(
@@ -343,10 +406,9 @@ async fn post_flake(
     Json(event): Json<FlakeEvent>,
 ) -> Result<(StatusCode, Json<Value>), HttpError> {
     let identity = app.auth.authenticate(&headers)?;
-    if !identity.role.can_exec() {
-        return Err(HttpError::Forbidden);
-    }
-    app.store.record_flake(&identity.tenant, event).await?;
+    app.store
+        .record_flake(&identity.tenant, identity.role, event)
+        .await?;
     app.metrics.flakes.increment(1);
     Ok((StatusCode::ACCEPTED, Json(json!({"status": "recorded"}))))
 }

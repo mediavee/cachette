@@ -1,23 +1,27 @@
-use std::io;
+use std::convert::Infallible;
+use std::io::{self, IoSlice};
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::Router;
 use cachette_store::{CacheStore, StoreError};
 use hyper::server::conn::http1;
+use hyper::service::{Service, service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::server::graceful::{GracefulShutdown, Watcher};
 use hyper_util::service::TowerToHyperService;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use thiserror::Error;
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::select;
-use tokio::sync::{Semaphore, oneshot};
+use tokio::sync::{Semaphore, oneshot, watch};
 use tokio::task::{self, JoinHandle, JoinSet};
-use tokio::time::{self, Instant};
+use tokio::time::{self, Instant, Sleep};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::{self, crypto::ring as tls_ring};
 use tracing::{debug, warn};
@@ -27,7 +31,7 @@ use crate::config::{ServerConfig, TlsConfig};
 use crate::coord::Coordinator;
 use crate::metrics::Metrics;
 use crate::oidc::Oidc;
-use crate::routes::{App, router};
+use crate::routes::{App, Deadline, router};
 
 const MIN_HTTP1_BUFFER: usize = 8 * 1024;
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -247,10 +251,100 @@ async fn serve_http<T: AsyncRead + AsyncWrite + Unpin + 'static>(
     max_buf_size: usize,
     timeout: Duration,
 ) -> Result<(), hyper::Error> {
+    let (deadline, current_deadline) = watch::channel(None);
+    let stream = WriteDeadline {
+        stream,
+        deadline: current_deadline,
+        timer: Box::pin(time::sleep(Duration::ZERO)),
+    };
+    let routes = TowerToHyperService::new(routes);
+    let service = service_fn(move |request| {
+        let response = routes.call(request);
+        let deadline = deadline.clone();
+        async move {
+            let response = response.await?;
+            deadline.send_replace(response.extensions().get::<Deadline>().map(|value| value.0));
+            Ok::<_, Infallible>(response)
+        }
+    });
     let connection = http1::Builder::new()
         .max_buf_size(max_buf_size)
         .timer(TokioTimer::new())
         .header_read_timeout(timeout)
-        .serve_connection(TokioIo::new(stream), TowerToHyperService::new(routes));
+        .serve_connection(TokioIo::new(stream), service);
     watcher.watch(connection).await
+}
+
+struct WriteDeadline<T> {
+    stream: T,
+    deadline: watch::Receiver<Option<Instant>>,
+    timer: Pin<Box<Sleep>>,
+}
+
+impl<T> WriteDeadline<T> {
+    fn check_write<U>(
+        &mut self,
+        cx: &mut Context<'_>,
+        result: Poll<io::Result<U>>,
+    ) -> Poll<io::Result<U>> {
+        // Hyper may stop polling the body while its socket is full.
+        if result.is_pending()
+            && let Some(deadline) = *self.deadline.borrow()
+        {
+            if self.timer.deadline() != deadline {
+                self.timer.as_mut().reset(deadline);
+            }
+            if self.timer.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "response write timed out",
+                )));
+            }
+        }
+        result
+    }
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for WriteDeadline<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for WriteDeadline<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let result = Pin::new(&mut self.stream).poll_write(cx, buf);
+        self.check_write(cx, result)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let result = Pin::new(&mut self.stream).poll_write_vectored(cx, bufs);
+        self.check_write(cx, result)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let result = Pin::new(&mut self.stream).poll_flush(cx);
+        self.check_write(cx, result)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let result = Pin::new(&mut self.stream).poll_shutdown(cx);
+        self.check_write(cx, result)
+    }
 }

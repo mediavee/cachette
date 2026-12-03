@@ -5,6 +5,7 @@
 //! request is always derived from the bearer token, so no request below carries one.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -198,7 +199,7 @@ pub struct ClaimRequest {
 }
 
 /// The server's answer to a [`ClaimRequest`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ClaimResponse {
@@ -208,6 +209,9 @@ pub enum ClaimResponse {
         attempt_id: u64,
         /// Lease length granted.
         lease_secs: u64,
+        /// Opaque credential required to publish under the lease.
+        #[serde(default)]
+        lease_token: String,
     },
     /// A verdict already exists; there is nothing to run.
     Cached {
@@ -223,15 +227,53 @@ pub enum ClaimResponse {
     },
 }
 
+impl fmt::Debug for ClaimResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Granted {
+                attempt_id,
+                lease_secs,
+                ..
+            } => f
+                .debug_struct("Granted")
+                .field("attempt_id", attempt_id)
+                .field("lease_secs", lease_secs)
+                .finish_non_exhaustive(),
+            Self::Cached { verdict } => f.debug_struct("Cached").field("verdict", verdict).finish(),
+            Self::Busy {
+                holder_host_id,
+                retry_after_ms,
+            } => f
+                .debug_struct("Busy")
+                .field("holder_host_id", holder_host_id)
+                .field("retry_after_ms", retry_after_ms)
+                .finish(),
+        }
+    }
+}
+
 /// `POST /api/v1/exec/complete`: publish the verdict of a claimed action.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompleteRequest {
     /// Key of the action that ran.
     pub action_key: ContentHash,
     /// The `attempt_id` of the granting [`ClaimResponse`].
     pub attempt_id: u64,
+    /// Opaque credential returned with the grant.
+    #[serde(default)]
+    pub lease_token: String,
     /// What happened.
     pub verdict: ActionVerdict,
+}
+
+impl fmt::Debug for CompleteRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CompleteRequest")
+            .field("action_key", &self.action_key)
+            .field("attempt_id", &self.attempt_id)
+            .field("verdict", &self.verdict)
+            .finish_non_exhaustive()
+    }
 }
 
 /// `POST /api/v1/exec/supersede`: cancel older generations of a lineage across hosts.
@@ -308,6 +350,8 @@ pub type EnvKeys = BTreeSet<String>;
 #[cfg(test)]
 mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    use serde_json::json;
 
     use super::*;
 
@@ -455,6 +499,7 @@ mod tests {
             ClaimResponse::Granted {
                 attempt_id: 7,
                 lease_secs: 600,
+                lease_token: "lease-secret".to_owned(),
             },
             ClaimResponse::Cached { verdict: verdict() },
             ClaimResponse::Busy {
@@ -467,6 +512,7 @@ mod tests {
         let complete = CompleteRequest {
             action_key: key,
             attempt_id: 7,
+            lease_token: "lease-secret".to_owned(),
             verdict: verdict(),
         };
         assert_eq!(roundtrip(&complete), complete);
@@ -517,12 +563,33 @@ mod tests {
         let json = serde_json::to_string(&ClaimResponse::Granted {
             attempt_id: 7,
             lease_secs: 60,
+            lease_token: "lease-secret".to_owned(),
         })
         .unwrap();
         assert_eq!(
             json,
-            r#"{"status":"granted","attempt_id":7,"lease_secs":60}"#
+            r#"{"status":"granted","attempt_id":7,"lease_secs":60,"lease_token":"lease-secret"}"#
         );
+    }
+
+    #[test]
+    fn legacy_lease_messages_default_to_an_empty_token() {
+        let reply = serde_json::from_str::<ClaimResponse>(
+            r#"{"status":"granted","attempt_id":7,"lease_secs":60}"#,
+        )
+        .unwrap();
+        assert!(
+            matches!(reply, ClaimResponse::Granted { lease_token, .. } if lease_token.is_empty())
+        );
+
+        let verdict = verdict();
+        let complete: CompleteRequest = serde_json::from_value(json!({
+            "action_key": verdict.action_key,
+            "attempt_id": 7,
+            "verdict": verdict,
+        }))
+        .unwrap();
+        assert_eq!(complete.lease_token, "");
     }
 
     #[test]
