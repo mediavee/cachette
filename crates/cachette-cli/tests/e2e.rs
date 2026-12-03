@@ -7,6 +7,7 @@ mod e2e {
     use std::cell::RefCell;
     use std::fs;
     use std::io::{BufRead, BufReader};
+    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, ExitStatus, Output, Stdio};
     use std::sync::mpsc;
@@ -572,5 +573,105 @@ cross_host = true
             "{}",
             text(&second.stdout)
         );
+    }
+
+    #[test]
+    fn run_mode_uses_the_callers_environment_and_never_the_daemons() {
+        let sandbox = Sandbox::new();
+        let repo = sandbox.worktree("repo", &[]);
+
+        // The first client starts the daemon, so the daemon inherits this environment.
+        let first = sandbox
+            .command("s", &repo)
+            .args(["exec", "--", "true"])
+            .env("FOO", "first")
+            .env("DAEMON_ONLY", "leaked")
+            .output()
+            .unwrap();
+        assert_eq!(code(&first), 0, "{}", text(&first.stderr));
+
+        let second = sandbox
+            .command("s", &repo)
+            .args([
+                "exec",
+                "--",
+                "sh",
+                "-c",
+                "echo $FOO:$BAR:${DAEMON_ONLY-unset}",
+            ])
+            .env("FOO", "second")
+            .env("BAR", "ok")
+            .output()
+            .unwrap();
+        assert_eq!(code(&second), 0, "{}", text(&second.stderr));
+        assert_eq!(text(&second.stdout), "second:ok:unset\n");
+
+        // `job.json` carries that environment: nobody else may read it.
+        let jobs = sandbox.path("s/jobs");
+        for job in fs::read_dir(jobs).unwrap().flatten() {
+            let mode = fs::metadata(job.path().join("job.json"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "{}", job.path().display());
+        }
+    }
+
+    #[test]
+    fn a_build_whose_outputs_are_not_materialized_never_exits_zero() {
+        let sandbox = Sandbox::new();
+
+        // The worktree is edited while the build runs: the outputs describe inputs that are gone.
+        let stale = sandbox.path("stale");
+        let config = format!(
+            r#"version = 1
+
+[tasks.build]
+mode = "build"
+cmd = ["/bin/sh", "-c", "mkdir -p dist && echo out > dist/o.txt && echo edited > '{}/src/main.txt'"]
+inputs = ["src/**"]
+outputs = ["dist"]
+env = ["PATH"]
+"#,
+            stale.display()
+        );
+        let stale = sandbox.worktree(
+            "stale",
+            &[("cachette.toml", &config), ("src/main.txt", "source")],
+        );
+        let run = sandbox.run("s", &stale, &["exec", "build"]);
+        assert_eq!(code(&run), 76, "{}", text(&run.stderr));
+        assert!(
+            text(&run.stderr).contains("stale worktree: outputs skipped"),
+            "{}",
+            text(&run.stderr)
+        );
+        assert!(!stale.join("dist").exists(), "nothing may be written");
+
+        // A cached archive that cannot be restored.
+        let runlog = sandbox.path("runlog");
+        let config = build_config(&runlog);
+        let repo = sandbox.worktree(
+            "repo",
+            &[("cachette.toml", &config), ("src/main.txt", "source")],
+        );
+        let built = sandbox.run("t", &repo, &["exec", "build"]);
+        assert_eq!(code(&built), 0, "{}", text(&built.stderr));
+        let archive = fs::read_dir(sandbox.path("t/actions"))
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path().join("outputs.tar.zst"))
+            .find(|path| path.exists())
+            .unwrap();
+        fs::write(&archive, b"not a zstd stream").unwrap();
+        fs::remove_dir_all(repo.join("dist")).unwrap();
+        let refused = sandbox.run("t", &repo, &["exec", "build"]);
+        assert_ne!(code(&refused), 0, "{}", text(&refused.stderr));
+        assert!(
+            text(&refused.stderr).contains("cannot restore outputs"),
+            "{}",
+            text(&refused.stderr)
+        );
+        assert!(!repo.join("dist").exists());
     }
 }

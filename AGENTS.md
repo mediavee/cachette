@@ -46,7 +46,7 @@ one side together with the other, and with the end-to-end test of `cachette-cli`
 | `src/main.rs` | Dispatch, exit codes, the musl allocator. |
 | `src/cli.rs` | Every subcommand and flag (clap). |
 | `src/common.rs` | Terminal output, `host.toml` loading, server credentials, atomic file writes. |
-| `src/exec_cmd.rs` | `exec`, `attach`, and the hidden `__daemon` and `__run-job`. |
+| `src/exec_cmd.rs` | `exec`, `attach`, and the hidden `__spawn-daemon`, `__daemon` and `__run-job`. |
 | `src/serve_cmd.rs` | `serve`: config layering, the only Tokio runtime, graceful shutdown. |
 | `src/ops_cmd.rs` | `supersede`, `status`, `diagnose`, `purge-author`, `oidc-login`. |
 | `src/init_cmd.rs` | `init` (starter `cachette.toml`) and `setup` (client configuration). |

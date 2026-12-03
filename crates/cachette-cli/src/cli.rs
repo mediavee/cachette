@@ -44,6 +44,9 @@ pub(crate) enum Command {
     /// Internal: the local daemon, started on demand by `exec`
     #[command(name = "__daemon", hide = true)]
     Daemon,
+    /// Internal: starts `__daemon` detached and exits at once, so the daemon outlives its client
+    #[command(name = "__spawn-daemon", hide = true)]
+    SpawnDaemon,
     /// Internal: the guardian of one job, started by the daemon
     #[command(name = "__run-job", hide = true)]
     RunJob {

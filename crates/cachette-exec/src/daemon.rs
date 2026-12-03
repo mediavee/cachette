@@ -15,16 +15,19 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
-use cachette_core::config::{HostConfig, InterruptPolicy};
+use cachette_core::config::{HostConfig, InterruptPolicy, TaskMode};
 use cachette_core::key::ContentHash;
 use cachette_core::protocol::{
     DaemonRequest, DaemonResponse, JobSpec, JobState, JobSummary, LineageSpec, PROTOCOL_VERSION,
 };
+use rustix::io::Errno;
+use rustix::process::setsid;
 use uuid::Uuid;
 
 use crate::error::ExecError;
 use crate::fsutil::{
-    FileLock, LockAttempt, now_epoch_ms, read_json, read_json_opt, write_json_atomic,
+    FileLock, LockAttempt, now_epoch_ms, read_json, read_json_opt, write_bytes_atomic,
+    write_json_atomic, write_json_private,
 };
 use crate::guardian::reap_orphaned_job;
 use crate::job::{JobExit, JobKeys, JobMeta, JobRecord, summarize};
@@ -33,7 +36,7 @@ use crate::local_cache::LocalCache;
 use crate::scheduler::{self, Candidate, Capacity, Usage, Weight};
 use crate::snapshot::live_fingerprint;
 use crate::subscriptions::{Generations, Order, Subscription};
-use crate::{ENV_STATE_DIR, GUARDIAN_SUBCOMMAND};
+use crate::{DAEMON_SUBCOMMAND, ENV_STATE_DIR, GUARDIAN_SUBCOMMAND};
 
 const TICK: Duration = Duration::from_millis(20);
 const HEAD_POLL: Duration = Duration::from_millis(250);
@@ -91,10 +94,42 @@ struct Daemon {
     shutdown: AtomicBool,
 }
 
+/// Starts `<this executable> __daemon` detached from the caller and returns at once.
+///
+/// This is the body of `cachette __spawn-daemon`: the short-lived process that exits right after
+/// the spawn, so the daemon is re-parented to `init` instead of staying a child of the client
+/// (no zombie when it exits, no signal meant for the client's tree). The daemon makes itself a
+/// session leader with `setsid`, which only works for a process that is not a group leader: it
+/// is therefore deliberately not given its own process group here.
+pub fn spawn_detached_daemon() -> Result<(), ExecError> {
+    let exe = std::env::current_exe().map_err(ExecError::io("current_exe"))?;
+    Command::new(&exe)
+        .arg(DAEMON_SUBCOMMAND)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(drop)
+        .map_err(ExecError::io(&exe))
+}
+
 /// Runs the daemon until it receives `shutdown`. Blocks.
+///
+/// The process becomes a session leader first, so a hangup or a Ctrl-C of whoever started it
+/// never reaches it.
 ///
 /// Fails with [`ExecError::DaemonAlreadyRunning`] when another daemon holds `daemon.lock`.
 pub fn run_daemon(opts: DaemonOptions) -> Result<(), ExecError> {
+    match setsid() {
+        // Already a session leader (a supervisor started us that way).
+        Ok(_) | Err(Errno::PERM) => {}
+        Err(e) => {
+            return Err(ExecError::Io {
+                path: PathBuf::from("setsid"),
+                source: e.into(),
+            });
+        }
+    }
     let layout = StateLayout::new(opts.host.state_dir.clone());
     fs::create_dir_all(layout.jobs_dir()).map_err(ExecError::io(layout.jobs_dir()))?;
     let _unique = match FileLock::try_acquire(&layout.daemon_lock())? {
@@ -103,6 +138,10 @@ pub fn run_daemon(opts: DaemonOptions) -> Result<(), ExecError> {
             return Err(ExecError::DaemonAlreadyRunning(layout.root().to_path_buf()));
         }
     };
+    write_bytes_atomic(
+        &layout.daemon_pid(),
+        std::process::id().to_string().as_bytes(),
+    )?;
     let socket = layout.daemon_socket();
     // The lock proves no live daemon owns the old socket file.
     let _ = fs::remove_file(&socket);
@@ -148,6 +187,7 @@ pub fn run_daemon(opts: DaemonOptions) -> Result<(), ExecError> {
         }
     }
     let _ = fs::remove_file(&socket);
+    let _ = fs::remove_file(daemon.layout.daemon_pid());
     Ok(())
 }
 
@@ -342,6 +382,10 @@ impl Daemon {
             (!job.is_terminal()
                 && job.record.expected_fingerprint == Some(fingerprint)
                 && !job.record.spec.no_cache
+                // Outputs are written into the worktree of the job's own guardian: a build
+                // submitted from another worktree needs its own job (and the cache serves it).
+                && (job.record.spec.task.mode != TaskMode::Build
+                    || job.record.spec.repo_root == subscription.repo_root)
                 // The guardian writes `exit.json` before the next tick marks the job done: joining
                 // it then would hand back a result whose outputs nobody restores.
                 && !self.layout.job(*id).exit.exists())
@@ -414,7 +458,8 @@ impl Daemon {
                 let exit = JobExit::new(JobState::Superseded);
                 let _ = fs::create_dir_all(&paths.dir)
                     .and_then(|()| {
-                        write_json_atomic(&paths.record, &job.record).map_err(std::io::Error::other)
+                        write_json_private(&paths.record, &job.record)
+                            .map_err(std::io::Error::other)
                     })
                     .and_then(|()| {
                         write_json_atomic(&paths.exit, &exit).map_err(std::io::Error::other)
@@ -616,7 +661,8 @@ impl Daemon {
         if job.subs.len() > 1 {
             fs::write(&paths.shared, b"").map_err(ExecError::io(&paths.shared))?;
         }
-        write_json_atomic(&paths.record, &job.record)?;
+        // `job.json` carries the caller's environment, secrets included.
+        write_json_private(&paths.record, &job.record)?;
         let mut child = Command::new(&self.opts.cachette_bin)
             .arg(GUARDIAN_SUBCOMMAND)
             .arg(id.to_string())

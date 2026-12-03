@@ -7,7 +7,9 @@
 //! <state_dir>/recent/<task>.json  last manifests per task, for `cachette diagnose`
 //! ```
 //!
-//! Every mutation takes `<state_dir>/cache.lock`, so concurrent guardians cannot corrupt it.
+//! `<state_dir>/actions/.cache.lock` is a kernel `flock`: every mutation (store, eviction, flake
+//! mark, history) holds it exclusively and every lookup holds it shared, so concurrent
+//! guardians never see an entry half written or half evicted.
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -95,8 +97,16 @@ impl LocalCache {
         })
     }
 
+    fn lock_path(&self) -> PathBuf {
+        self.layout.actions_dir().join(".cache.lock")
+    }
+
     fn lock(&self) -> Result<FileLock, ExecError> {
-        FileLock::acquire(&self.layout.root().join("cache.lock"))
+        FileLock::acquire(&self.lock_path())
+    }
+
+    fn lock_shared(&self) -> Result<FileLock, ExecError> {
+        FileLock::acquire_shared(&self.lock_path())
     }
 
     /// Directory of one action.
@@ -107,6 +117,7 @@ impl LocalCache {
     /// Looks an action up and marks it recently used. Flaky entries are returned too: the
     /// caller decides whether to trust them.
     pub fn lookup(&self, key: &ContentHash) -> Result<Option<CacheEntry>, ExecError> {
+        let _guard = self.lock_shared()?;
         let dir = self.entry_dir(key);
         let Some(verdict) = read_json_opt::<ActionVerdict>(&dir.join("verdict.json"))? else {
             return Ok(None);
@@ -151,8 +162,12 @@ impl LocalCache {
                 }
             }
             let final_dir = self.entry_dir(&key);
-            remove_any(&final_dir).map_err(ExecError::io(&final_dir))?;
-            fs::rename(&staging, &final_dir).map_err(ExecError::io(&final_dir))
+            if fs::symlink_metadata(&final_dir).is_ok_and(|meta| meta.is_dir()) {
+                replace_entry_files(&staging, &final_dir)
+            } else {
+                remove_any(&final_dir).map_err(ExecError::io(&final_dir))?;
+                fs::rename(&staging, &final_dir).map_err(ExecError::io(&final_dir))
+            }
         })();
         if stored.is_err() {
             let _ = remove_any(&staging);
@@ -323,6 +338,26 @@ impl LocalCache {
     }
 }
 
+/// Replaces the files of an existing entry one by one, then drops the staging directory.
+///
+/// Swapping the directory would leave a moment when the entry does not exist, and a guardian that
+/// looked the archive up just before would find it gone. A file renamed over another never
+/// leaves its path empty, and a reader that already opened the old one keeps reading it. The
+/// verdict goes last: it is what makes the entry visible to a lookup.
+fn replace_entry_files(staging: &Path, final_dir: &Path) -> Result<(), ExecError> {
+    let outputs = final_dir.join("outputs.tar.zst");
+    if staging.join("outputs.tar.zst").exists() {
+        fs::rename(staging.join("outputs.tar.zst"), &outputs).map_err(ExecError::io(&outputs))?;
+    } else {
+        remove_any(&outputs).map_err(ExecError::io(&outputs))?;
+    }
+    for name in ["manifest.json", "verdict.json"] {
+        let dest = final_dir.join(name);
+        fs::rename(staging.join(name), &dest).map_err(ExecError::io(&dest))?;
+    }
+    remove_any(staging).map_err(ExecError::io(staging))
+}
+
 fn dir_size(path: &Path) -> u64 {
     let Ok(entries) = fs::read_dir(path) else {
         return 0;
@@ -419,6 +454,56 @@ mod tests {
         assert!(cache.lookup(&a).unwrap().is_some());
         assert!(cache.lookup(&c).unwrap().is_some());
         assert!(cache.size_bytes() <= 25_000);
+    }
+
+    #[test]
+    fn rewriting_an_entry_never_swaps_its_directory() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache = LocalCache::open(&StateLayout::new(dir.path()), u64::MAX).unwrap();
+        let key = put(&cache, "same-key", 100);
+        let entry_dir = cache.entry_dir(&key);
+        let before = fs::metadata(&entry_dir).unwrap().ino();
+        let archive = cache.lookup(&key).unwrap().unwrap().outputs.unwrap();
+        let mut open_archive = fs::File::open(&archive).unwrap();
+
+        put(&cache, "same-key", 200);
+        // A swapped directory has a gap during which the path a guardian just looked up is gone.
+        assert_eq!(fs::metadata(&entry_dir).unwrap().ino(), before);
+        assert_eq!(fs::metadata(&archive).unwrap().len(), 200);
+        // A reader that already opened the archive keeps reading the one it opened.
+        let mut old = Vec::new();
+        std::io::Read::read_to_end(&mut open_archive, &mut old).unwrap();
+        assert_eq!(old.len(), 100);
+        assert!(cache.lookup(&key).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_looked_up_archive_never_vanishes_while_the_entry_is_rewritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = LocalCache::open(&StateLayout::new(dir.path()), u64::MAX).unwrap();
+        let key = put(&cache, "same-key", 20_000);
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                let mut opened = 0_u32;
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    if let Some(path) = cache.lookup(&key).unwrap().and_then(|e| e.outputs) {
+                        // A guardian opens the archive a moment after the lookup.
+                        fs::File::open(&path).expect("the archive vanished after the lookup");
+                        opened += 1;
+                    }
+                }
+                opened
+            });
+            for _ in 0..150 {
+                put(&cache, "same-key", 20_000);
+            }
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert!(reader.join().unwrap() > 0, "the reader never saw the entry");
+        });
+        assert!(cache.lookup(&key).unwrap().is_some());
     }
 
     #[test]

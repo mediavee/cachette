@@ -2,7 +2,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -26,14 +26,28 @@ pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<
     write_bytes_atomic(path, &bytes)
 }
 
+/// Like [`write_json_atomic`], for a file that may hold secrets: readable by its owner only.
+pub(crate) fn write_json_private<T: Serialize>(path: &Path, value: &T) -> Result<(), ExecError> {
+    let bytes = serde_json::to_vec_pretty(value).map_err(ExecError::json(path))?;
+    write_atomic_with_mode(path, &bytes, 0o600)
+}
+
 pub(crate) fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), ExecError> {
+    write_atomic_with_mode(path, bytes, 0o666)
+}
+
+fn write_atomic_with_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<(), ExecError> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let name = path
         .file_name()
         .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
     let tmp = dir.join(format!(".{name}.tmp-{}", Uuid::now_v7().simple()));
     let result = (|| {
-        let mut file = File::create(&tmp)?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(&tmp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         fs::rename(&tmp, path)
@@ -115,9 +129,18 @@ impl FileLock {
 
     /// Waits until the lock is free.
     pub(crate) fn acquire(path: &Path) -> Result<Self, ExecError> {
+        Self::acquire_as(path, FlockOperation::LockExclusive)
+    }
+
+    /// Waits until no writer holds the lock; other shared holders do not block.
+    pub(crate) fn acquire_shared(path: &Path) -> Result<Self, ExecError> {
+        Self::acquire_as(path, FlockOperation::LockShared)
+    }
+
+    fn acquire_as(path: &Path, operation: FlockOperation) -> Result<Self, ExecError> {
         let file = open_lock_file(path)?;
         loop {
-            match flock(&file, FlockOperation::LockExclusive) {
+            match flock(&file, operation) {
                 Ok(()) => return Ok(Self { _file: file }),
                 Err(Errno::INTR) => {}
                 Err(e) => {

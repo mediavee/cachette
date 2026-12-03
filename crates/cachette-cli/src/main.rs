@@ -38,6 +38,7 @@ fn main() -> ExitCode {
         Command::PurgeAuthor(args) => ops_cmd::purge_author(&args).map(|()| ExitCode::SUCCESS),
         Command::OidcLogin(args) => ops_cmd::oidc_login(&args).map(|()| ExitCode::SUCCESS),
         Command::Daemon => exec_cmd::daemon().map(|()| ExitCode::SUCCESS),
+        Command::SpawnDaemon => exec_cmd::spawn_daemon().map(|()| ExitCode::SUCCESS),
         Command::RunJob { job_id } => exec_cmd::run_job(job_id).map(|()| ExitCode::SUCCESS),
     };
     result.unwrap_or_else(|error| {

@@ -12,6 +12,8 @@ import concurrent.futures
 import http.client
 import os
 import shutil
+import signal
+import socket
 import statistics
 import subprocess
 import sys
@@ -38,6 +40,41 @@ def measure_cmd(cmd: list[str], runs: int = 15, env: dict | None = None) -> tupl
         times.append((time.perf_counter() - t0) * 1000.0)
     times.sort()
     return statistics.median(times), times[int(len(times) * 0.95)]
+
+
+def stop_daemon(state_dir: str) -> None:
+    """Stops the daemon that `cachette exec` started on demand in `state_dir`.
+
+    The daemon detaches from its client by design, so nothing else ends it: left alone it would
+    outlive the benchmark as an orphan `__daemon` holding a deleted state directory.
+    """
+    pid = None
+    try:
+        with open(os.path.join(state_dir, "daemon.pid")) as f:
+            pid = int(f.read().strip())
+    except (OSError, ValueError):
+        pass
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(5)
+            s.connect(os.path.join(state_dir, "daemon.sock"))
+            s.sendall(b'{"type":"shutdown"}\n')
+            s.recv(256)
+    except OSError:
+        pass
+    if pid is None:
+        return
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.05)
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
 
 
 def http_bench(host: str, port: int, path: str, method: str, payload: bytes,
@@ -121,8 +158,8 @@ def main():
 
     work = tempfile.mkdtemp(prefix="cachette-bench-", dir="/tmp")
     server = None
+    state_dir = os.path.join(work, "state")
     try:
-        state_dir = os.path.join(work, "state")
         os.makedirs(state_dir, exist_ok=True)
         env = os.environ.copy()
         env["CACHETTE_STATE_DIR"] = state_dir
@@ -133,9 +170,6 @@ def main():
         print(f"CLI --version : median {v_med:.2f} ms (p95 {v_p95:.2f} ms)")
         print(f"CLI status    : median {s_med:.2f} ms (p95 {s_p95:.2f} ms)")
         print(f"CLI exec true : median {e_med:.2f} ms (p95 {e_p95:.2f} ms)")
-
-        # Clean up local daemon started by exec
-        subprocess.run([bin_path, "status"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
 
         tokens = os.path.join(work, "tokens.toml")
         with open(tokens, "w") as f:
@@ -205,6 +239,7 @@ def main():
             p = http_bench(host, port, f"/gradle/put-{sz}", "PUT", payload, "bench-secret", p_c, p_n, server.pid)
             print(f"| PUT (fast) | {label} | {p_c} | {p['reqs']} | {p['rps']:.0f} | {p['mib_s']:.0f} | {p['p50_ms']:.2f} | {p['p95_ms']:.2f} | {p['peak_rss_mib']:.1f} | {p['errors']} |")
     finally:
+        stop_daemon(state_dir)
         if server is not None:
             server.terminate()
             try:

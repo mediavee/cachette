@@ -31,7 +31,7 @@ mod scheduler;
 mod subscriptions;
 
 pub use client::{Client, DaemonLaunch, DaemonStatus, SupersedeOutcome, WaitOutcome};
-pub use daemon::{DaemonOptions, run_daemon};
+pub use daemon::{DaemonOptions, run_daemon, spawn_detached_daemon};
 pub use error::ExecError;
 pub use guardian::run_job_guardian;
 pub use layout::StateLayout;
@@ -45,3 +45,6 @@ pub const ENV_HOST_CONFIG: &str = "CACHETTE_HOST_CONFIG";
 pub const GUARDIAN_SUBCOMMAND: &str = "__run-job";
 /// First argument of the re-executed binary that runs the daemon: `cachette __daemon`.
 pub const DAEMON_SUBCOMMAND: &str = "__daemon";
+/// First argument of the short-lived binary that starts `__daemon` and exits at once, so the
+/// daemon is re-parented to `init`: `cachette __spawn-daemon`.
+pub const SPAWN_DAEMON_SUBCOMMAND: &str = "__spawn-daemon";

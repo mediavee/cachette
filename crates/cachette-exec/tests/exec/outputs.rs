@@ -7,7 +7,7 @@ use std::path::Path;
 
 use cachette_core::config::TaskMode;
 use cachette_core::protocol::JobState;
-use cachette_exec::job::OutputsDisposition;
+use cachette_exec::job::{EXIT_OUTPUTS_NOT_MATERIALIZED, OutputsDisposition};
 use cachette_exec::outputs::{WorktreeLock, restore_outputs};
 use cachette_exec::snapshot::prepare_snapshot;
 use tar::EntryType;
@@ -141,12 +141,19 @@ fn concurrent_generations_never_mix_their_outputs() {
     // The old generation finishes last: its outputs describe v1 and must not touch dist/.
     touch(&gate("old").1);
     let old_done = wait_finished(&client, old.job_id);
-    assert_eq!(old_done.state, JobState::Succeeded);
+    // The command succeeded but its outputs were not written: the job must not look successful.
+    assert_eq!(old_done.state, JobState::Failed);
+    assert_eq!(old_done.exit_code, Some(EXIT_OUTPUTS_NOT_MATERIALIZED));
     let old_exit = exit_of(&env, old.job_id);
+    assert!(
+        old_exit
+            .note
+            .unwrap()
+            .contains("stale worktree: outputs skipped")
+    );
     assert_eq!(
-        old_exit.outputs,
-        OutputsDisposition::SkippedStaleWorktree,
-        "{old_exit:?}"
+        exit_of(&env, old.job_id).outputs,
+        OutputsDisposition::SkippedStaleWorktree
     );
     assert_eq!(listing(&repo.join("dist")), ["only-v2.txt"]);
     assert_eq!(read(&repo.join("dist/only-v2.txt")), "new\n");
@@ -230,4 +237,91 @@ fn hostile_archives_never_reach_git_hooks() {
         assert_eq!(fs::read_dir(repo.join(".git/hooks")).unwrap().count(), 0);
         assert!(!repo.join("dist").exists());
     }
+}
+
+#[test]
+fn two_worktrees_building_the_same_inputs_each_get_their_own_outputs() {
+    let env = Env::new(4);
+    let _daemon = env.start_daemon();
+    let client = env.client();
+    let files = [("src/lib.txt", "source")];
+    let (first, second) = (
+        env.worktree("first", &files),
+        env.worktree("second", &files),
+    );
+    let (started, go, finished) = (env.path("started"), env.path("go"), env.path("finished"));
+    let task = build_task(&format!(
+        "{}; mkdir dist && echo built > dist/a.txt",
+        gated(&started, &go, &finished)
+    ));
+
+    let a = client
+        .submit_job(job(&first, "build", task.clone()))
+        .unwrap();
+    wait_for_file(&started);
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    // Same inputs, same action key, but another worktree: joining the running job would leave
+    // this one without a `dist/`.
+    let b = client.submit_job(job(&second, "build", task)).unwrap();
+    assert_ne!(
+        a.job_id, b.job_id,
+        "the second worktree joined the first one's job"
+    );
+
+    touch(&go);
+    for (done, repo) in [(a.job_id, &first), (b.job_id, &second)] {
+        let summary = wait_finished(&client, done);
+        assert!(
+            matches!(summary.state, JobState::Succeeded | JobState::Cached),
+            "{summary:?}"
+        );
+        assert_eq!(summary.exit_code.unwrap_or(0), 0);
+        assert_eq!(
+            read(&repo.join("dist/a.txt")),
+            "built\n",
+            "{}",
+            repo.display()
+        );
+    }
+}
+
+#[test]
+fn a_single_file_output_root_is_restored_from_the_cache() {
+    let env = Env::new(2);
+    let _daemon = env.start_daemon();
+    let client = env.client();
+    let runlog = env.path("runlog");
+    let task = cachette_core::config::TaskConfig {
+        outputs: vec!["app.txt".to_owned()],
+        ..pure_task(
+            &format!(
+                "echo packed > app.txt && echo ran >> '{}'",
+                runlog.display()
+            ),
+            TaskMode::Build,
+        )
+    };
+    let repo = env.worktree("repo", &[("src/lib.txt", "source")]);
+    let spec = job(&repo, "build", task.clone());
+
+    let first = wait_finished(&client, client.submit_job(spec.clone()).unwrap().job_id);
+    assert_eq!(first.state, JobState::Succeeded, "{first:?}");
+    assert_eq!(read(&repo.join("app.txt")), "packed\n");
+
+    fs::remove_file(repo.join("app.txt")).unwrap();
+    let second = wait_finished(&client, client.submit_job(spec).unwrap().job_id);
+    assert_eq!(second.state, JobState::Cached, "{second:?}");
+    assert_eq!(read(&repo.join("app.txt")), "packed\n");
+
+    let other = env.worktree("other", &[("src/lib.txt", "source")]);
+    let third = wait_finished(
+        &client,
+        client
+            .submit_job(job(&other, "build", task))
+            .unwrap()
+            .job_id,
+    );
+    assert_eq!(third.state, JobState::Cached, "{third:?}");
+    assert_eq!(read(&other.join("app.txt")), "packed\n");
+    assert_eq!(read(&runlog), "ran\n");
 }

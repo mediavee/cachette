@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
 
 use cachette_core::key::{ContentHash, validate_output_roots};
@@ -21,6 +21,23 @@ use crate::layout::StateLayout;
 use crate::snapshot::normalize_rel;
 
 const ZSTD_LEVEL: i32 = 3;
+/// What one archive may unpack to by default: a hostile entry can claim gigabytes in a few bytes.
+pub const DEFAULT_MAX_EXTRACTED_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Bounds on what [`restore_outputs_with`] accepts from an archive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestoreLimits {
+    /// Total size of the regular files of the archive once unpacked.
+    pub max_extracted_bytes: u64,
+}
+
+impl Default for RestoreLimits {
+    fn default() -> Self {
+        Self {
+            max_extracted_bytes: DEFAULT_MAX_EXTRACTED_BYTES,
+        }
+    }
+}
 
 /// The exclusive right to modify the output roots of one worktree.
 ///
@@ -210,24 +227,41 @@ struct Staging {
     present: bool,
 }
 
-/// Replaces the declared output roots of a worktree with the content of `archive`.
+/// Replaces the declared output roots of a worktree with the content of `archive`, within the
+/// default [`RestoreLimits`].
 ///
 /// The archive is extracted next to each root first; only when all of it was accepted are the
 /// old roots moved aside and the new ones renamed in. A rejected archive leaves the worktree
 /// exactly as it was. `_lock` proves the caller holds the worktree's write lock.
 pub fn restore_outputs(
-    _lock: &WorktreeLock,
+    lock: &WorktreeLock,
     archive: &Path,
     repo_root: &Path,
     outputs: &[String],
 ) -> Result<(), ExecError> {
+    restore_outputs_with(lock, archive, repo_root, outputs, RestoreLimits::default())
+}
+
+/// [`restore_outputs`] with explicit limits.
+pub fn restore_outputs_with(
+    _lock: &WorktreeLock,
+    archive: &Path,
+    repo_root: &Path,
+    outputs: &[String],
+    limits: RestoreLimits,
+) -> Result<(), ExecError> {
     validate_output_roots(outputs, &[])?;
     let mut stagings = Vec::new();
+    let mut created_dirs = Vec::new();
+    let mut result = Ok(());
     for output in outputs {
         let components = components_of(output);
         let final_path = repo_root.join(components.join("/"));
         let parent = final_path.parent().unwrap_or(repo_root);
-        ensure_real_dirs(repo_root, parent)?;
+        if let Err(e) = ensure_real_dirs(repo_root, parent, &mut created_dirs) {
+            result = Err(e);
+            break;
+        }
         let name = components.last().map_or("out", String::as_str);
         stagings.push(Staging {
             temp: parent.join(format!(".{name}.cachette-new-{}", Uuid::now_v7().simple())),
@@ -236,31 +270,37 @@ pub fn restore_outputs(
             present: false,
         });
     }
-    let extracted = extract_archive(archive, &mut stagings);
-    if let Err(e) = extracted {
+    if result.is_ok() {
+        result = extract_archive(archive, &mut stagings, limits).and_then(|()| {
+            match stagings.iter().find(|s| !s.present) {
+                Some(missing) => Err(unsafe_entry(
+                    &missing.root_components.join("/"),
+                    "the archive lacks a declared output root",
+                )),
+                None => swap_all(&stagings),
+            }
+        });
+    }
+    if result.is_err() {
+        // Whatever failed, the worktree must look as it did: no staging left, and no directory
+        // that only this restoration needed.
         for staging in &stagings {
             let _ = remove_any(&staging.temp);
         }
-        return Err(e);
-    }
-    if let Some(missing) = stagings.iter().find(|s| !s.present) {
-        let name = missing.root_components.join("/");
-        for staging in &stagings {
-            let _ = remove_any(&staging.temp);
+        for dir in created_dirs.iter().rev() {
+            let _ = fs::remove_dir(dir);
         }
-        return Err(unsafe_entry(
-            &name,
-            "the archive lacks a declared output root",
-        ));
     }
-    for staging in &stagings {
-        swap_into_place(staging)?;
-    }
-    Ok(())
+    result
 }
 
-/// Creates the missing directories between the worktree and `dir`, refusing symlinks.
-fn ensure_real_dirs(repo_root: &Path, dir: &Path) -> Result<(), ExecError> {
+/// Creates the missing directories between the worktree and `dir`, refusing symlinks, and
+/// appends the ones it created to `created`.
+fn ensure_real_dirs(
+    repo_root: &Path,
+    dir: &Path,
+    created: &mut Vec<PathBuf>,
+) -> Result<(), ExecError> {
     let relative = dir.strip_prefix(repo_root).unwrap_or(Path::new(""));
     let mut current = repo_root.to_path_buf();
     for component in relative.components() {
@@ -275,6 +315,7 @@ fn ensure_real_dirs(repo_root: &Path, dir: &Path) -> Result<(), ExecError> {
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 fs::create_dir(&current).map_err(ExecError::io(&current))?;
+                created.push(current.clone());
             }
             Err(e) => return Err(ExecError::io(&current)(e)),
         }
@@ -282,36 +323,111 @@ fn ensure_real_dirs(repo_root: &Path, dir: &Path) -> Result<(), ExecError> {
     Ok(())
 }
 
-fn swap_into_place(staging: &Staging) -> Result<(), ExecError> {
+/// Moves every old root aside and every staged root into its place, or none of them.
+fn swap_all(stagings: &[Staging]) -> Result<(), ExecError> {
+    let mut swapped: Vec<(&Staging, Option<PathBuf>)> = Vec::new();
+    for staging in stagings {
+        match swap_into_place(staging) {
+            Ok(old) => swapped.push((staging, old)),
+            Err(e) => {
+                for (done, old) in swapped.iter().rev() {
+                    let _ = remove_any(&done.final_path);
+                    if let Some(old) = old {
+                        let _ = fs::rename(old, &done.final_path);
+                    }
+                }
+                return Err(e);
+            }
+        }
+    }
+    for old in swapped.into_iter().filter_map(|(_, old)| old) {
+        // The new roots are in place: a backup that cannot be deleted is litter, not a failure.
+        let _ = remove_any(&old);
+    }
+    Ok(())
+}
+
+/// Renames the staged root over its final path and returns where the old one was moved to.
+fn swap_into_place(staging: &Staging) -> Result<Option<PathBuf>, ExecError> {
     let parent = staging.final_path.parent().unwrap_or(Path::new("."));
     let name = staging.root_components.last().map_or("out", String::as_str);
     let old = parent.join(format!(".{name}.cachette-old-{}", Uuid::now_v7().simple()));
     let had_old = match fs::rename(&staging.final_path, &old) {
         Ok(()) => true,
         Err(e) if e.kind() == io::ErrorKind::NotFound => false,
-        Err(e) => {
-            let _ = remove_any(&staging.temp);
-            return Err(ExecError::io(&staging.final_path)(e));
-        }
+        Err(e) => return Err(ExecError::io(&staging.final_path)(e)),
     };
     if let Err(e) = fs::rename(&staging.temp, &staging.final_path) {
         if had_old {
             let _ = fs::rename(&old, &staging.final_path);
         }
-        let _ = remove_any(&staging.temp);
         return Err(ExecError::io(&staging.final_path)(e));
     }
-    if had_old {
-        remove_any(&old).map_err(ExecError::io(&old))?;
+    Ok(had_old.then_some(old))
+}
+
+/// Refuses to write outputs over something that is also an input.
+///
+/// On a case-insensitive filesystem (APFS, NTFS) `Dist` and `dist` are one directory although
+/// the lexical check on the configuration sees two: only the identity (device and inode) of the
+/// real files tells. `inputs` are the resolved input files of the worktree, relative to it.
+pub fn ensure_outputs_disjoint_from_inputs(
+    _lock: &WorktreeLock,
+    repo_root: &Path,
+    outputs: &[String],
+    inputs: &[String],
+) -> Result<(), ExecError> {
+    let mut roots: Vec<((u64, u64), &str)> = Vec::new();
+    for output in outputs {
+        let abs = repo_root.join(components_of(output).join("/"));
+        match fs::symlink_metadata(&abs) {
+            Ok(meta) => roots.push(((meta.dev(), meta.ino()), output)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(ExecError::io(&abs)(e)),
+        }
+    }
+    if roots.is_empty() {
+        return Ok(());
+    }
+    let mut checked: HashSet<String> = HashSet::new();
+    for input in inputs {
+        let mut prefix = String::new();
+        for component in input.split('/') {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(component);
+            if !checked.insert(prefix.clone()) {
+                continue;
+            }
+            // An input that vanished since it was hashed cannot alias anything.
+            let Ok(meta) = fs::symlink_metadata(repo_root.join(&prefix)) else {
+                break;
+            };
+            if let Some((_, output)) = roots
+                .iter()
+                .find(|(identity, _)| *identity == (meta.dev(), meta.ino()))
+            {
+                return Err(unusable(
+                    output,
+                    "is the same file or directory as an input (a case-insensitive alias?)",
+                ));
+            }
+        }
     }
     Ok(())
 }
 
-fn extract_archive(archive: &Path, stagings: &mut [Staging]) -> Result<(), ExecError> {
+fn extract_archive(
+    archive: &Path,
+    stagings: &mut [Staging],
+    limits: RestoreLimits,
+) -> Result<(), ExecError> {
     let file = File::open(archive).map_err(ExecError::io(archive))?;
     let decoder = zstd::Decoder::new(BufReader::new(file)).map_err(ExecError::io(archive))?;
     let mut tar = Archive::new(decoder);
     let mut symlinks: HashSet<Vec<String>> = HashSet::new();
+    let mut extracted: u64 = 0;
     for entry in tar.entries().map_err(ExecError::io(archive))? {
         let mut entry = entry.map_err(ExecError::io(archive))?;
         let kind = entry.header().entry_type();
@@ -340,9 +456,16 @@ fn extract_archive(archive: &Path, stagings: &mut [Staging]) -> Result<(), ExecE
                     .map_err(ExecError::io(&target))?;
             }
             EntryType::Regular | EntryType::Continuous => {
-                if rest.is_empty() {
-                    return Err(unsafe_entry(&shown, "an output root must be a directory"));
+                // The header size is what the decoder will hand out: the archive's own
+                // compressed size says nothing about it.
+                extracted = extracted.saturating_add(entry.header().size().unwrap_or(u64::MAX));
+                if extracted > limits.max_extracted_bytes {
+                    return Err(unsafe_entry(
+                        &shown,
+                        "the archive unpacks to more than the allowed size",
+                    ));
                 }
+                // An empty `rest` is a root that is a single file: it goes to the staging path.
                 let mode = file_mode(entry.header().mode().map_err(ExecError::io(archive))?);
                 write_file(&target, mode, &mut entry, &shown)?;
             }
@@ -653,6 +776,206 @@ mod tests {
         let lock = WorktreeLock::acquire(&layout(dir.path()), &wt).unwrap();
         assert!(restore_outputs(&lock, &archive, &wt, &outputs).is_err());
         assert_eq!(fs::read_dir(wt.join(".git/hooks")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn single_file_roots_roundtrip_next_to_directory_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, dst) = (dir.path().join("snap"), dir.path().join("wt"));
+        make_tree(&src);
+        fs::write(src.join("app.txt"), "packed").unwrap();
+        fs::set_permissions(src.join("app.txt"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::create_dir_all(dst.join("dist")).unwrap();
+        // What stood in the way of each root, a directory where a file goes and the reverse.
+        fs::create_dir_all(dst.join("app.txt/old")).unwrap();
+        fs::write(dst.join("dist/stale.txt"), "old").unwrap();
+        let outputs = vec!["app.txt".to_owned(), "dist".to_owned()];
+        let archive = dir.path().join("out.tar.zst");
+        archive_outputs(&src, &outputs, &archive).unwrap();
+
+        let lock = WorktreeLock::acquire(&layout(dir.path()), &dst).unwrap();
+        restore_outputs(&lock, &archive, &dst, &outputs).unwrap();
+        assert_eq!(fs::read_to_string(dst.join("app.txt")).unwrap(), "packed");
+        assert_eq!(
+            fs::metadata(dst.join("app.txt"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o111,
+            0o111
+        );
+        assert!(!dst.join("dist/stale.txt").exists());
+        assert_eq!(fs::read_to_string(dst.join("dist/a.txt")).unwrap(), "alpha");
+        assert_eq!(
+            fs::read_dir(&dst).unwrap().count(),
+            2,
+            "no staging or backup left"
+        );
+    }
+
+    #[test]
+    fn a_file_root_cannot_also_be_a_directory_in_the_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = dir.path().join("wt");
+        fs::create_dir_all(&wt).unwrap();
+        fs::write(wt.join("app.txt"), "keep").unwrap();
+        let lock = WorktreeLock::acquire(&layout(dir.path()), &wt).unwrap();
+        let outputs = vec!["app.txt".to_owned()];
+        let file = EntryType::Regular;
+        for entries in [
+            vec![("app.txt", file, "", "x"), ("app.txt/inner", file, "", "y")],
+            vec![("app.txt", file, "", "x"), ("app.txt", file, "", "y")],
+            vec![("app.txt", EntryType::Symlink, "other", "")],
+        ] {
+            let archive = dir.path().join("evil.tar.zst");
+            raw_archive(&archive, &entries);
+            assert!(restore_outputs(&lock, &archive, &wt, &outputs).is_err());
+            assert_eq!(fs::read_to_string(wt.join("app.txt")).unwrap(), "keep");
+            assert_eq!(fs::read_dir(&wt).unwrap().count(), 1, "staging cleaned up");
+        }
+    }
+
+    #[test]
+    fn an_archive_that_unpacks_too_big_is_refused_and_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, wt) = (dir.path().join("snap"), dir.path().join("wt"));
+        fs::create_dir_all(src.join("build/out")).unwrap();
+        // Compresses to a few bytes, unpacks to 64 KiB.
+        fs::write(src.join("build/out/zeros"), vec![0_u8; 64 * 1024]).unwrap();
+        fs::create_dir_all(&wt).unwrap();
+        let outputs = vec!["build/out".to_owned()];
+        let archive = dir.path().join("o.tar.zst");
+        archive_outputs(&src, &outputs, &archive).unwrap();
+        assert!(fs::metadata(&archive).unwrap().len() < 1024);
+
+        let lock = WorktreeLock::acquire(&layout(dir.path()), &wt).unwrap();
+        let tight = RestoreLimits {
+            max_extracted_bytes: 32 * 1024,
+        };
+        let err = restore_outputs_with(&lock, &archive, &wt, &outputs, tight).unwrap_err();
+        assert!(
+            matches!(&err, ExecError::UnsafeArchive { reason, .. } if reason.contains("more than the allowed size")),
+            "{err}"
+        );
+        assert_eq!(
+            fs::read_dir(&wt).unwrap().count(),
+            0,
+            "not even `build/` is left"
+        );
+
+        let roomy = RestoreLimits {
+            max_extracted_bytes: 64 * 1024,
+        };
+        restore_outputs_with(&lock, &archive, &wt, &outputs, roomy).unwrap();
+        assert_eq!(
+            fs::metadata(wt.join("build/out/zeros")).unwrap().len(),
+            64 * 1024
+        );
+        assert_eq!(
+            RestoreLimits::default().max_extracted_bytes,
+            512 * 1024 * 1024
+        );
+    }
+
+    #[test]
+    fn a_failure_on_a_later_root_cleans_every_staging_and_created_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = dir.path().join("wt");
+        fs::create_dir_all(wt.join("keep")).unwrap();
+        let lock = WorktreeLock::acquire(&layout(dir.path()), &wt).unwrap();
+        let outputs = vec!["x/a".to_owned(), "y/b".to_owned(), "keep/c".to_owned()];
+        let archive = dir.path().join("evil.tar.zst");
+        let file = EntryType::Regular;
+        raw_archive(
+            &archive,
+            &[
+                ("x/a/", EntryType::Directory, "", ""),
+                ("x/a/f", file, "", "1"),
+                ("y/b/", EntryType::Directory, "", ""),
+                ("y/b/../../escape", file, "", "2"),
+            ],
+        );
+        assert!(restore_outputs(&lock, &archive, &wt, &outputs).is_err());
+        let names: Vec<_> = fs::read_dir(&wt)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(
+            names,
+            ["keep"],
+            "x/ and y/ were only created for this restoration"
+        );
+        assert_eq!(fs::read_dir(wt.join("keep")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_failed_swap_puts_every_earlier_root_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path();
+        let staged = |name: &str, content: &str| {
+            let temp = parent.join(format!(".{name}.cachette-new-1"));
+            fs::create_dir_all(&temp).unwrap();
+            fs::write(temp.join("f"), content).unwrap();
+            Staging {
+                root_components: vec![name.to_owned()],
+                final_path: parent.join(name),
+                temp,
+                present: true,
+            }
+        };
+        fs::create_dir_all(parent.join("one")).unwrap();
+        fs::write(parent.join("one/f"), "old").unwrap();
+        let first = staged("one", "new");
+        let mut second = staged("two", "new");
+        // Its staging directory is gone: renaming it into place fails after `one` was swapped.
+        fs::remove_dir_all(&second.temp).unwrap();
+        second.present = true;
+
+        assert!(swap_all(&[first, second]).is_err());
+        assert_eq!(fs::read_to_string(parent.join("one/f")).unwrap(), "old");
+        assert!(!parent.join("two").exists());
+        let mut names: Vec<_> = fs::read_dir(parent)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["one"], "no backup left behind");
+    }
+
+    #[test]
+    fn outputs_that_are_the_same_file_as_an_input_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = dir.path().join("wt");
+        fs::create_dir_all(wt.join("src")).unwrap();
+        fs::write(wt.join("src/a.txt"), "input").unwrap();
+        fs::write(wt.join("other.txt"), "other").unwrap();
+        fs::hard_link(wt.join("src/a.txt"), wt.join("alias.txt")).unwrap();
+        let lock = WorktreeLock::acquire(&layout(dir.path()), &wt).unwrap();
+        let inputs = vec!["src/a.txt".to_owned(), "other.txt".to_owned()];
+
+        let clean = vec!["dist".to_owned(), "fresh.txt".to_owned()];
+        ensure_outputs_disjoint_from_inputs(&lock, &wt, &clean, &inputs).unwrap();
+        let aliased = vec!["alias.txt".to_owned()];
+        let err = ensure_outputs_disjoint_from_inputs(&lock, &wt, &aliased, &inputs).unwrap_err();
+        assert!(matches!(err, ExecError::UnusableOutput { .. }), "{err}");
+    }
+
+    /// `Src` and `src` are one directory on APFS, which the lexical check on the configuration
+    /// cannot know. Skipped on a case-sensitive filesystem, where there is no alias to find.
+    #[test]
+    fn a_case_alias_of_an_input_directory_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = dir.path().join("wt");
+        fs::create_dir_all(wt.join("src")).unwrap();
+        fs::write(wt.join("src/a.txt"), "input").unwrap();
+        let case_insensitive = wt.join("SRC").exists();
+        let lock = WorktreeLock::acquire(&layout(dir.path()), &wt).unwrap();
+        let outputs = vec!["SRC".to_owned()];
+        let inputs = vec!["src/a.txt".to_owned()];
+        let result = ensure_outputs_disjoint_from_inputs(&lock, &wt, &outputs, &inputs);
+        assert_eq!(result.is_err(), case_insensitive, "{result:?}");
     }
 
     #[test]

@@ -54,6 +54,11 @@ pub struct JobKeys {
     pub fingerprint: ContentHash,
 }
 
+/// Exit code of a job whose command succeeded but whose outputs could not be put in the
+/// worktree (it changed meanwhile, or the restoration was refused). Never `0`: the caller
+/// must not go on as if `dist/` were there.
+pub const EXIT_OUTPUTS_NOT_MATERIALIZED: i32 = 76;
+
 /// What happened to the declared outputs of a `build`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

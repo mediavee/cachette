@@ -2,10 +2,13 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::thread::sleep;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
 use cachette_core::config::{HostConfig, TaskConfig, TaskMode};
@@ -65,10 +68,22 @@ impl Env {
         Client::new(&self.state)
     }
 
+    /// Makes the host talk to the cache server at `url`; call before starting a daemon.
+    pub(crate) fn use_server(&mut self, url: &str) {
+        self.host.server_url = Some(url.to_owned());
+        fs::write(&self.host_toml, toml::to_string(&self.host).unwrap()).unwrap();
+    }
+
     /// Starts a daemon process and waits until it answers.
     pub(crate) fn start_daemon(&self) -> DaemonProcess {
+        self.start_daemon_with(&[])
+    }
+
+    /// Like [`Env::start_daemon`], with extra variables in the daemon's own environment.
+    pub(crate) fn start_daemon_with(&self, envs: &[(&str, &str)]) -> DaemonProcess {
         let child = Command::new(TESTBIN)
             .arg("__daemon")
+            .envs(envs.iter().copied())
             .env(ENV_STATE_DIR, &self.state)
             .env(ENV_HOST_CONFIG, &self.host_toml)
             .stdin(Stdio::null())
@@ -261,4 +276,135 @@ pub(crate) fn raw_archive(dest: &Path, entries: &[(&str, tar::EntryType, &str, &
         .unwrap()
         .flush()
         .unwrap();
+}
+
+/// One request received by a [`MockServer`].
+#[derive(Debug, Clone)]
+pub(crate) struct Recorded {
+    pub(crate) method: String,
+    pub(crate) path: String,
+    /// Header names are lower-cased.
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) body: Vec<u8>,
+}
+
+impl Recorded {
+    pub(crate) fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+/// A canned answer: status and body.
+pub(crate) type Reply = (u16, Vec<u8>);
+
+type Handler = dyn Fn(&Recorded) -> Reply + Send + Sync;
+
+/// A minimal HTTP/1.1 server on a free port that records every request and answers through a
+/// closure: one request per connection, so nothing depends on keep-alive behaviour.
+pub(crate) struct MockServer {
+    pub(crate) url: String,
+    requests: Arc<Mutex<Vec<Recorded>>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl MockServer {
+    pub(crate) fn start(handler: impl Fn(&Recorded) -> Reply + Send + Sync + 'static) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let handler: Arc<Handler> = Arc::new(handler);
+        {
+            let (requests, stop) = (Arc::clone(&requests), Arc::clone(&stop));
+            thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let (requests, handler) = (Arc::clone(&requests), Arc::clone(&handler));
+                            thread::spawn(move || serve_once(stream, &requests, &*handler));
+                        }
+                        Err(_) => sleep(Duration::from_millis(5)),
+                    }
+                }
+            });
+        }
+        Self {
+            url,
+            requests,
+            stop,
+        }
+    }
+
+    pub(crate) fn requests(&self) -> Vec<Recorded> {
+        self.requests.lock().unwrap().clone()
+    }
+
+    pub(crate) fn requests_to(&self, method: &str, path_part: &str) -> Vec<Recorded> {
+        self.requests()
+            .into_iter()
+            .filter(|r| r.method == method && r.path.contains(path_part))
+            .collect()
+    }
+}
+
+impl Drop for MockServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+fn serve_once(mut stream: TcpStream, requests: &Mutex<Vec<Recorded>>, handler: &Handler) {
+    stream.set_nonblocking(false).unwrap();
+    let mut buffer = Vec::new();
+    let mut chunk = [0_u8; 8192];
+    let head_end = loop {
+        if let Some(at) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+            break at;
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => buffer.extend_from_slice(&chunk[..n]),
+        }
+    };
+    let head = String::from_utf8_lossy(&buffer[..head_end]).into_owned();
+    let mut lines = head.lines();
+    let mut first = lines.next().unwrap_or_default().split_whitespace();
+    let (method, path) = (
+        first.next().unwrap_or_default().to_owned(),
+        first.next().unwrap_or_default().to_owned(),
+    );
+    let headers: Vec<(String, String)> = lines
+        .filter_map(|line| line.split_once(':'))
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_owned()))
+        .collect();
+    let length: usize = headers
+        .iter()
+        .find(|(k, _)| k == "content-length")
+        .and_then(|(_, v)| v.parse().ok())
+        .unwrap_or(0);
+    let mut body = buffer[head_end + 4..].to_vec();
+    while body.len() < length {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => body.extend_from_slice(&chunk[..n]),
+        }
+    }
+    let recorded = Recorded {
+        method,
+        path,
+        headers,
+        body,
+    };
+    let (status, reply) = handler(&recorded);
+    requests.lock().unwrap().push(recorded);
+    let _ = write!(
+        stream,
+        "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
+        reply.len()
+    );
+    let _ = stream.write_all(&reply);
 }

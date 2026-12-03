@@ -3,6 +3,7 @@
 //! Every call degrades gracefully: an unreachable, slow or misbehaving server yields `None` or
 //! `false`, never an error, and local execution carries on alone.
 
+use std::fmt;
 use std::fs::{self, File};
 use std::io;
 use std::path::Path;
@@ -18,6 +19,8 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use ureq::Agent;
 use ureq::SendBody;
+
+use crate::outputs::hash_file;
 
 /// `POST`: ask to execute an action.
 pub const PATH_CLAIM: &str = "/api/v1/exec/claim";
@@ -38,6 +41,26 @@ fn outputs_path(key: &ContentHash) -> String {
 
 /// Header that fences an outputs upload with the attempt of a granted claim.
 pub const HEADER_ATTEMPT_ID: &str = "x-cachette-attempt-id";
+/// Header carrying the secret of the granted claim, next to [`HEADER_ATTEMPT_ID`].
+pub const HEADER_LEASE_TOKEN: &str = "x-cachette-lease-token";
+
+/// What a granted claim gives the right to publish under.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Lease {
+    /// Fencing token of the claim.
+    pub attempt_id: u64,
+    /// The credential that proves the holder is the one that was granted.
+    pub lease_token: String,
+}
+
+impl fmt::Debug for Lease {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Lease")
+            .field("attempt_id", &self.attempt_id)
+            .field("lease_token", &"<redacted>")
+            .finish()
+    }
+}
 
 /// The claim body: the core request plus the lineage that makes the lease cancellable.
 #[derive(Serialize)]
@@ -171,27 +194,29 @@ impl RemoteClient {
     }
 
     /// Downloads the outputs archive of an action to `dest`.
-    pub fn download_outputs(&self, key: &ContentHash, dest: &Path) -> bool {
+    ///
+    /// The archive is kept only when its BLAKE3 digest is `expected` (the `outputs_hash` of the
+    /// verdict): a server, or whoever sits between, must not be able to swap it.
+    pub fn download_outputs(&self, key: &ContentHash, expected: &ContentHash, dest: &Path) -> bool {
         let Some(mut response) = self.get(&self.transfer_agent, &outputs_path(key)) else {
             return false;
         };
         let copied = File::create(dest).and_then(|mut file| {
             io::copy(&mut response.body_mut().as_reader(), &mut file).map(drop)
         });
-        if copied.is_err() {
+        let verified = copied.is_ok()
+            && hash_file(dest)
+                .map_err(|e| tracing::debug!("{}: {e}", dest.display()))
+                .is_ok_and(|actual| actual == *expected);
+        if !verified {
             let _ = fs::remove_file(dest);
         }
-        copied.is_ok()
+        verified
     }
 
-    /// Uploads the outputs archive of an action. During a lease, `attempt_id` must be the one
-    /// of the granting claim: the server refuses unfenced uploads.
-    pub fn upload_outputs(
-        &self,
-        key: &ContentHash,
-        archive: &Path,
-        attempt_id: Option<u64>,
-    ) -> bool {
+    /// Uploads the outputs archive of an action. During a lease, `lease` must be the one of the
+    /// granting claim: the server refuses unfenced uploads.
+    pub fn upload_outputs(&self, key: &ContentHash, archive: &Path, lease: Option<&Lease>) -> bool {
         let Ok(mut file) = File::open(archive) else {
             return false;
         };
@@ -203,8 +228,10 @@ impl RemoteClient {
         if self.token.is_some() {
             request = request.header("Authorization", self.auth());
         }
-        if let Some(id) = attempt_id {
-            request = request.header(HEADER_ATTEMPT_ID, id.to_string());
+        if let Some(lease) = lease {
+            request = request
+                .header(HEADER_ATTEMPT_ID, lease.attempt_id.to_string())
+                .header(HEADER_LEASE_TOKEN, &lease.lease_token);
         }
         // Without it `SendBody::from_reader` falls back to chunked encoding.
         request = request.header("Content-Length", len.to_string());
@@ -240,11 +267,15 @@ mod tests {
         };
         assert!(client.claim(&claim, None).is_none());
         let dir = tempfile::tempdir().unwrap();
-        assert!(!client.download_outputs(&key, &dir.path().join("o")));
+        assert!(!client.download_outputs(&key, &key, &dir.path().join("o")));
         assert!(!dir.path().join("o").exists());
         let archive = dir.path().join("a");
         fs::write(&archive, "x").unwrap();
-        assert!(!client.upload_outputs(&key, &archive, Some(1)));
+        let lease = Lease {
+            attempt_id: 1,
+            lease_token: "t".to_owned(),
+        };
+        assert!(!client.upload_outputs(&key, &archive, Some(&lease)));
         assert!(
             RemoteClient::from_host(&HostConfig {
                 server_url: None,

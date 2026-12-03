@@ -347,16 +347,28 @@ pub fn fingerprint(manifest: &ActionManifest) -> ContentHash {
     bare.compute_key()
 }
 
+/// The worktree as it is right now: its fingerprint and the input files behind it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveInputs {
+    /// Comparable to [`PreparedAction::fingerprint`].
+    pub fingerprint: ContentHash,
+    /// The resolved inputs, relative to the worktree, sorted.
+    pub files: Vec<String>,
+}
+
+/// Hashes the inputs of the worktree as they are right now.
+pub fn live_inputs(host: &HostConfig, spec: &JobSpec) -> Result<LiveInputs, ExecError> {
+    let files = resolve_inputs(&spec.repo_root, &spec.task.inputs)?;
+    let digests = digest_inputs(&spec.repo_root, &files)?;
+    Ok(LiveInputs {
+        fingerprint: fingerprint(&build_manifest(host, spec, digests, BTreeMap::new())),
+        files,
+    })
+}
+
 /// The fingerprint of the worktree as it is right now.
 pub fn live_fingerprint(host: &HostConfig, spec: &JobSpec) -> Result<ContentHash, ExecError> {
-    let rels = resolve_inputs(&spec.repo_root, &spec.task.inputs)?;
-    let digests = digest_inputs(&spec.repo_root, &rels)?;
-    Ok(fingerprint(&build_manifest(
-        host,
-        spec,
-        digests,
-        BTreeMap::new(),
-    )))
+    live_inputs(host, spec).map(|live| live.fingerprint)
 }
 
 fn run_probes(

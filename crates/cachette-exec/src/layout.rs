@@ -31,6 +31,11 @@ impl StateLayout {
         self.root.join("daemon.lock")
     }
 
+    /// The pid of the running daemon, written once it holds `daemon.lock`.
+    pub fn daemon_pid(&self) -> PathBuf {
+        self.root.join("daemon.pid")
+    }
+
     /// Parent of every job directory.
     pub fn jobs_dir(&self) -> PathBuf {
         self.root.join("jobs")

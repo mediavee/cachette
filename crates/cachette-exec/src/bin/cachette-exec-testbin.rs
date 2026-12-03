@@ -1,7 +1,7 @@
 //! A stand-in for the `cachette` binary, used by the integration tests.
 //!
-//! It understands the subcommands the daemon and the client re-execute (`__daemon`,
-//! `__run-job <id>`) and one helper, `submit-and-wait <spec.json> <wait-max-ms>`, a client that
+//! It understands the subcommands the daemon and the client re-execute (`__spawn-daemon`,
+//! `__daemon`, `__run-job <id>`) and one helper, `submit-and-wait <spec.json> <wait-max-ms>`, a client that
 //! prints the job id and then waits, so a test can kill it mid-wait.
 
 use std::io::Write;
@@ -13,7 +13,8 @@ use cachette_core::config::HostConfig;
 use cachette_core::protocol::JobSpec;
 use cachette_exec::{
     Client, DAEMON_SUBCOMMAND, DaemonOptions, ENV_HOST_CONFIG, ENV_STATE_DIR, ExecError,
-    GUARDIAN_SUBCOMMAND, run_daemon, run_job_guardian,
+    GUARDIAN_SUBCOMMAND, SPAWN_DAEMON_SUBCOMMAND, run_daemon, run_job_guardian,
+    spawn_detached_daemon,
 };
 use uuid::Uuid;
 
@@ -31,6 +32,7 @@ fn run(args: &[String]) -> Result<(), String> {
             let id = Uuid::parse_str(id).map_err(|e| e.to_string())?;
             run_job_guardian(&env_path(ENV_STATE_DIR)?, id).map_err(fail)
         }
+        Some(SPAWN_DAEMON_SUBCOMMAND) => spawn_detached_daemon().map_err(fail),
         Some(DAEMON_SUBCOMMAND) => {
             let host =
                 HostConfig::from_file(&env_path(ENV_HOST_CONFIG)?).map_err(|e| e.to_string())?;

@@ -82,6 +82,9 @@ pub enum ExecError {
     /// The daemon refused or failed a request.
     #[error("daemon error: {0}")]
     Daemon(String),
+    /// The job has no `exit.json`, no guardian holds its lock and no daemon answers.
+    #[error("job {0} was orphaned: no guardian, no daemon and no exit.json; resubmit it")]
+    JobOrphaned(Uuid),
     /// No job has this identifier.
     #[error("unknown job {0}")]
     UnknownJob(Uuid),

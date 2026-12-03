@@ -4,7 +4,7 @@
 //! from the job directory, so a client can come and go (or be killed) while the job runs on.
 
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -16,17 +16,25 @@ use cachette_core::protocol::{DaemonRequest, DaemonResponse, JobSpec, JobSummary
 use uuid::Uuid;
 
 use crate::error::ExecError;
+use crate::fsutil::FileLock;
 use crate::job::disk_summary;
-use crate::layout::StateLayout;
-use crate::{DAEMON_SUBCOMMAND, ENV_STATE_DIR};
+use crate::layout::{JobPaths, StateLayout};
+use crate::{ENV_STATE_DIR, SPAWN_DAEMON_SUBCOMMAND};
 
 const POLL: Duration = Duration::from_millis(25);
 const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a daemon may stay silent on one request before the client gives up on it.
+const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// How often `attach_job` looks for a job nobody supervises any more.
+const ORPHAN_PROBE: Duration = Duration::from_secs(1);
+/// How long a job must look abandoned before `attach_job` believes it: a guardian that was just
+/// spawned has not taken its lock yet.
+const ORPHAN_GRACE: Duration = Duration::from_secs(2);
 
 /// How to start a daemon when none answers.
 #[derive(Debug, Clone)]
 pub struct DaemonLaunch {
-    /// The executable that understands `__daemon`.
+    /// The executable that understands `__spawn-daemon`.
     pub cachette_bin: PathBuf,
     /// Extra environment for the daemon, for example the path of its `host.toml`.
     pub envs: Vec<(String, String)>,
@@ -69,6 +77,7 @@ pub struct DaemonStatus {
 pub struct Client {
     layout: StateLayout,
     launch: Option<DaemonLaunch>,
+    request_timeout: Duration,
 }
 
 impl Client {
@@ -77,7 +86,16 @@ impl Client {
         Self {
             layout: StateLayout::new(state_dir),
             launch: None,
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
         }
+    }
+
+    /// Bounds how long one request waits for the daemon's answer (30 s by default): a daemon
+    /// that accepts connections and never answers must not hang the client for ever.
+    #[must_use]
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        self.request_timeout = timeout;
+        self
     }
 
     /// Starts a detached daemon on demand, when connecting fails.
@@ -105,27 +123,29 @@ impl Client {
             return Err(ExecError::DaemonUnavailable(first.to_string()));
         };
         std::fs::create_dir_all(self.layout.root()).map_err(ExecError::io(self.layout.root()))?;
-        let mut child = Command::new(&launch.cachette_bin)
-            .arg(DAEMON_SUBCOMMAND)
+        // The helper starts the daemon and exits at once, which re-parents the daemon to `init`.
+        // Its own process group keeps a Ctrl-C aimed at this client away from the daemon while
+        // the daemon is still being detached. A client that loses the race to start the daemon
+        // is not an error: the loser exits on `daemon.lock` and the winner answers.
+        let status = Command::new(&launch.cachette_bin)
+            .arg(SPAWN_DAEMON_SUBCOMMAND)
             .env(ENV_STATE_DIR, self.layout.root())
             .envs(launch.envs.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            // Its own process group: a Ctrl-C aimed at this client must not reach the daemon.
             .process_group(0)
-            .spawn()
+            .status()
             .map_err(ExecError::io(&launch.cachette_bin))?;
+        if !status.success() {
+            return Err(ExecError::DaemonUnavailable(format!(
+                "{SPAWN_DAEMON_SUBCOMMAND} of {} failed: {status}",
+                launch.cachette_bin.display()
+            )));
+        }
         let deadline = Instant::now() + DAEMON_START_TIMEOUT;
         loop {
             if let Ok(stream) = self.try_connect() {
-                return Ok(stream);
-            }
-            // Another client may have won the race to start it; ours then exits on `daemon.lock`.
-            if let Ok(Some(status)) = child.try_wait()
-                && !status.success()
-                && let Ok(stream) = self.try_connect()
-            {
                 return Ok(stream);
             }
             if Instant::now() >= deadline {
@@ -141,6 +161,13 @@ impl Client {
     /// Sends one request and reads its answer.
     pub fn request(&self, request: &DaemonRequest) -> Result<DaemonResponse, ExecError> {
         let stream = self.connect()?;
+        let socket_error = ExecError::io(self.layout.daemon_socket());
+        for result in [
+            stream.set_read_timeout(Some(self.request_timeout)),
+            stream.set_write_timeout(Some(self.request_timeout)),
+        ] {
+            result.map_err(ExecError::io(self.layout.daemon_socket()))?;
+        }
         let mut writer = stream
             .try_clone()
             .map_err(ExecError::io(self.layout.daemon_socket()))?;
@@ -151,9 +178,18 @@ impl Client {
             .write_all(text.as_bytes())
             .map_err(ExecError::io(self.layout.daemon_socket()))?;
         let mut line = String::new();
-        BufReader::new(stream)
-            .read_line(&mut line)
-            .map_err(ExecError::io(self.layout.daemon_socket()))?;
+        if let Err(e) = BufReader::new(stream).read_line(&mut line) {
+            return Err(
+                if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) {
+                    ExecError::DaemonUnavailable(format!(
+                        "the daemon did not answer within {:?}",
+                        self.request_timeout
+                    ))
+                } else {
+                    socket_error(e)
+                },
+            );
+        }
         match serde_json::from_str(line.trim())
             .map_err(|e| ExecError::Protocol(format!("bad response {line:?}: {e}")))?
         {
@@ -225,6 +261,7 @@ impl Client {
         let paths = self.layout.job(job_id);
         let (mut out_offset, mut err_offset) = (0_u64, 0_u64);
         let mut last_probe: Option<Instant> = None;
+        let mut abandoned_since: Option<Instant> = None;
         loop {
             // `exit.json` is written after the last byte of both logs: look first, then read.
             let finished = paths.exit.exists();
@@ -233,18 +270,38 @@ impl Client {
             if finished {
                 return disk_summary(&self.layout, job_id)?.ok_or(ExecError::UnknownJob(job_id));
             }
-            if !paths.record.exists()
-                && last_probe.is_none_or(|at| at.elapsed() >= Duration::from_secs(1))
-            {
-                // Still queued in the daemon, or lost with it.
+            if last_probe.is_none_or(|at| at.elapsed() >= ORPHAN_PROBE) {
                 last_probe = Some(Instant::now());
-                let summary = self.job_summary(job_id)?;
-                if summary.state.is_terminal() {
-                    return Ok(summary);
+                if paths.record.exists() {
+                    if self.is_abandoned(&paths)? {
+                        let since = *abandoned_since.get_or_insert_with(Instant::now);
+                        if since.elapsed() >= ORPHAN_GRACE {
+                            return Err(ExecError::JobOrphaned(job_id));
+                        }
+                    } else {
+                        abandoned_since = None;
+                    }
+                } else {
+                    // Still queued in the daemon, or lost with it.
+                    let summary = self.job_summary(job_id)?;
+                    if summary.state.is_terminal() {
+                        return Ok(summary);
+                    }
                 }
             }
             sleep(POLL);
         }
+    }
+
+    /// Whether nothing can ever write the `exit.json` of an admitted job: no daemon to reap it,
+    /// no guardian holding its lock.
+    fn is_abandoned(&self, paths: &JobPaths) -> Result<bool, ExecError> {
+        if self.try_connect().is_ok() {
+            return Ok(false);
+        }
+        // Lock first, `exit.json` second: a guardian writes them in the opposite order.
+        let held = FileLock::is_held(&paths.lock)?;
+        Ok(!held && !paths.exit.exists())
     }
 
     /// Retires the subscriptions of older generations of a lineage. An empty `task` covers

@@ -10,9 +10,10 @@ use anyhow::{Context, Result, bail};
 use cachette_core::config::{HostConfig, RepoConfig, TaskConfig, TaskMode};
 use cachette_core::duration::format_duration;
 use cachette_core::protocol::{JobSpec, JobState, JobSummary, LineageSpec};
+use cachette_exec::job::EXIT_OUTPUTS_NOT_MATERIALIZED;
 use cachette_exec::{
     Client, DaemonLaunch, DaemonOptions, ENV_HOST_CONFIG, ENV_STATE_DIR, WaitOutcome, run_daemon,
-    run_job_guardian,
+    run_job_guardian, spawn_detached_daemon,
 };
 use uuid::Uuid;
 
@@ -46,7 +47,7 @@ pub(crate) fn run(args: &ExecArgs) -> Result<ExitCode> {
     if args.verify {
         task.verify_rate = 1.0;
     }
-    let env = declared_env(&task);
+    let env = task_env(&task);
     let lineage = lineage_of(args, &repo_config, &repo_root, &task_name);
 
     let mut host = load_host(&args.state)?;
@@ -143,12 +144,17 @@ fn report_still_running(summary: &JobSummary, waited: Duration, format: Format) 
     Ok(())
 }
 
-/// The exit code of the job, or 1 when it has none (superseded, lost).
+/// The exit code of the job, which is `0` only when the job succeeded (or was served from the
+/// cache) with its outputs in place.
+///
+/// The command may well have exited with `0` while the job failed: its outputs could not be
+/// restored, or it was superseded. Such a job must never look successful to a script.
 fn exit_code(summary: &JobSummary) -> ExitCode {
-    let code = match (summary.exit_code, summary.state) {
-        (Some(code), _) => code,
-        (None, JobState::Succeeded | JobState::Cached) => 0,
-        (None, _) => 1,
+    let code = match (summary.state, summary.exit_code) {
+        (JobState::Succeeded | JobState::Cached, code) => code.unwrap_or(0),
+        (JobState::Failed, Some(0)) => EXIT_OUTPUTS_NOT_MATERIALIZED,
+        (_, Some(code)) if code != 0 => code,
+        (_, _) => 1,
     };
     // A signal death is negative: report it the way a shell does.
     let code = if code < 0 {
@@ -200,8 +206,16 @@ fn resolve_task(
     }
 }
 
-/// The declared variables that are set in this process.
-fn declared_env(task: &TaskConfig) -> BTreeMap<String, String> {
+/// The environment the job runs with, taken from this process.
+///
+/// `run` gets all of it, the daemon never lends its own: it was started by whichever client came
+/// first. `check` and `build` only see their declared variables, which are part of their key.
+fn task_env(task: &TaskConfig) -> BTreeMap<String, String> {
+    if task.mode == TaskMode::Run {
+        return std::env::vars_os()
+            .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
+            .collect();
+    }
     task.env
         .iter()
         .chain(&task.sensitive_env)
@@ -295,10 +309,92 @@ pub(crate) fn daemon() -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn spawn_daemon() -> Result<()> {
+    spawn_detached_daemon()?;
+    Ok(())
+}
+
 pub(crate) fn run_job(job_id: Uuid) -> Result<()> {
     let state_dir = std::env::var_os(ENV_STATE_DIR)
         .map(PathBuf::from)
         .with_context(|| format!("{ENV_STATE_DIR} is not set"))?;
     run_job_guardian(&state_dir, job_id)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn summary(state: JobState, exit_code: Option<i32>) -> JobSummary {
+        JobSummary {
+            job_id: Uuid::nil(),
+            state,
+            queue_pos: None,
+            elapsed_ms: 1,
+            eta_ms: None,
+            exit_code,
+            cache_hit: false,
+            action_key: None,
+            stdout_path: None,
+            stderr_path: None,
+            tail: String::new(),
+        }
+    }
+
+    #[test]
+    fn only_a_job_that_succeeded_or_hit_the_cache_exits_zero() {
+        let zero = ExitCode::from(0);
+        for state in [JobState::Succeeded, JobState::Cached] {
+            assert_eq!(exit_code(&summary(state, Some(0))), zero);
+            assert_eq!(exit_code(&summary(state, None)), zero);
+        }
+        // The command exited 0 but the job did not succeed: outputs refused, or superseded.
+        for state in [
+            JobState::Failed,
+            JobState::Superseded,
+            JobState::Running,
+            JobState::Queued,
+        ] {
+            for code in [Some(0), None] {
+                assert_ne!(exit_code(&summary(state, code)), zero, "{state:?} {code:?}");
+            }
+        }
+        assert_eq!(
+            exit_code(&summary(JobState::Failed, Some(0))),
+            ExitCode::from(76)
+        );
+        assert_eq!(
+            exit_code(&summary(
+                JobState::Failed,
+                Some(EXIT_OUTPUTS_NOT_MATERIALIZED)
+            )),
+            ExitCode::from(76)
+        );
+        assert_eq!(
+            exit_code(&summary(JobState::Failed, Some(3))),
+            ExitCode::from(3)
+        );
+        // A signal death is reported the way a shell does.
+        assert_eq!(
+            exit_code(&summary(JobState::Failed, Some(-9))),
+            ExitCode::from(137)
+        );
+    }
+
+    #[test]
+    fn run_gets_the_whole_environment_and_other_modes_only_what_they_declare() {
+        let run = TaskConfig {
+            mode: TaskMode::Run,
+            ..TaskConfig::default()
+        };
+        let env = task_env(&run);
+        assert_eq!(env.get("PATH"), std::env::var("PATH").ok().as_ref());
+        let check = TaskConfig {
+            mode: TaskMode::Check,
+            env: vec!["PATH".to_owned()],
+            ..TaskConfig::default()
+        };
+        assert_eq!(task_env(&check).keys().collect::<Vec<_>>(), ["PATH"]);
+    }
 }

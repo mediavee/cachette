@@ -35,10 +35,41 @@ pub(crate) fn signal_group(pgid: u32, signal: Signal) {
 
 /// An opaque token that changes when the pid is reused: the start time as `ps` prints it.
 pub(crate) fn start_token(pid: u32) -> Option<String> {
-    let out = Command::new("ps")
-        .args(["-o", "lstart=", "-p", &pid.to_string()])
-        .output()
-        .ok()?;
+    let out = ps_start_time(pid).output().ok()?;
     let token = String::from_utf8_lossy(&out.stdout).trim().to_owned();
     (out.status.success() && !token.is_empty()).then_some(token)
+}
+
+fn ps_start_time(pid: u32) -> Command {
+    let mut command = Command::new("ps");
+    command
+        .args(["-o", "lstart=", "-p", &pid.to_string()])
+        // The token recorded by a guardian is compared with one read later, possibly by another
+        // process: the locale and the time zone of whoever runs `ps` must not change its text.
+        .env("LC_ALL", "C")
+        .env("TZ", "UTC");
+    command
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ps_runs_in_the_c_locale_and_utc() {
+        let command = ps_start_time(1);
+        let envs: Vec<_> = command
+            .get_envs()
+            .map(|(k, v)| (k.to_str().unwrap(), v.and_then(|v| v.to_str())))
+            .collect();
+        assert!(envs.contains(&("LC_ALL", Some("C"))), "{envs:?}");
+        assert!(envs.contains(&("TZ", Some("UTC"))), "{envs:?}");
+    }
+
+    #[test]
+    fn our_own_start_token_is_stable() {
+        let pid = std::process::id();
+        let first = start_token(pid).unwrap();
+        assert_eq!(start_token(pid), Some(first));
+    }
 }
