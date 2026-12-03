@@ -92,7 +92,7 @@ mod tests {
 
     fn lineage(lineage: &str, task: &str, generation: u64) -> LineageSpec {
         LineageSpec {
-            repo: "boat2".to_owned(),
+            repo: "demo-repo".to_owned(),
             lineage: lineage.to_owned(),
             task: task.to_owned(),
             generation,

@@ -1,7 +1,6 @@
 name: clients
 
-# The real clients against the real binary: Gradle (9.8.1 and the latest 8.x)
-# and the pinned sccache release. Only the demo projects of this repository are built.
+# Real clients against the real v2 binary: Gradle, sccache, Turborepo v8 and Bazel HTTP.
 on:
   push:
     branches: [main]
@@ -19,68 +18,32 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  gradle:
-    name: gradle ${{ matrix.gradle }} (${{ matrix.os }})
+  clients:
+    name: real clients (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
-        # "8" is the latest 8.x release, resolved by the script.
-        gradle: ['9.8.1', '8']
-    env:
-      GRADLE_VERSION: ${{ matrix.gradle }}
     steps:
       - uses: actions/checkout@v7
-      # Gradle 8.x runs on Java 24 at most; 21 serves both lines.
       - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '21'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.8.1'
+      - name: Install sccache
+        run: |
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            brew install sccache
+          else
+            cargo install sccache --locked
+          fi
       - run: rustup toolchain install stable --profile minimal
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release
-      - name: Roundtrip, refused and read-token push
-        run: tests/clients/gradle/run.sh
-      # The check must go red on a cache that holds nothing, or a pass proves nothing.
-      - name: Control, empty server must fail
-        run: |
-          if CLIENTS_SKIP_WARMUP=1 tests/clients/gradle/run.sh roundtrip >control.log 2>&1; then
-            cat control.log; echo "the control passed on an empty cache"; exit 1
-          fi
-          grep -q 'zero FROM-CACHE tasks' control.log || { cat control.log; echo "failed for another reason"; exit 1; }
-          echo "control failed as expected: $(grep 'zero FROM-CACHE' control.log)"
-
-  sccache:
-    name: sccache (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    steps:
-      - uses: actions/checkout@v7
-      - run: rustup toolchain install stable --profile minimal
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release
-      - name: Default and SCCACHE_WEBDAV_DISABLE_CREATE_DIR
-        run: tests/clients/sccache/run.sh default no-create-dir
-      - name: Objects over max_object_size get a 413 and the build goes on
-        run: tests/clients/sccache/run.sh drop
-      - name: Control, empty server must fail
-        run: |
-          if CLIENTS_SKIP_WARMUP=1 tests/clients/sccache/run.sh default >control.log 2>&1; then
-            cat control.log; echo "the control passed on an empty cache"; exit 1
-          fi
-          grep -q 'zero sccache hits' control.log || { cat control.log; echo "failed for another reason"; exit 1; }
-          echo "control failed as expected: $(grep 'zero sccache hits' control.log)"
-      # A limit that splits nothing must fail the drop scenario, or its pass proves nothing.
-      - name: Control, a limit that drops nothing must fail
-        run: |
-          if DROP_MAX_OBJECT_SIZE=64MiB tests/clients/sccache/run.sh drop >control-drop.log 2>&1; then
-            cat control-drop.log; echo "the control passed without a single 413"; exit 1
-          fi
-          grep -q 'objects dropped with a 413: got 0' control-drop.log || { cat control-drop.log; echo "failed for another reason"; exit 1; }
-          echo "control failed as expected: $(grep 'objects dropped with a 413' control-drop.log)"
+      - run: cargo build --release --locked --bin cachette
+      - name: Run real-client verification (Turbo v8, Bazel HTTP, sccache, Gradle)
+        run: bash scripts/test-clients.sh all target/release/cachette

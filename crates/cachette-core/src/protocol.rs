@@ -184,7 +184,7 @@ pub struct JobSummary {
     pub tail: String,
 }
 
-/// `POST /api/v1/claim`: ask to execute an action.
+/// `POST /api/v1/exec/claim`: ask to execute an action.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClaimRequest {
     /// Key of the action about to run.
@@ -223,7 +223,7 @@ pub enum ClaimResponse {
     },
 }
 
-/// `POST /api/v1/complete`: publish the verdict of a claimed action.
+/// `POST /api/v1/exec/complete`: publish the verdict of a claimed action.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompleteRequest {
     /// Key of the action that ran.
@@ -234,7 +234,7 @@ pub struct CompleteRequest {
     pub verdict: ActionVerdict,
 }
 
-/// `POST /api/v1/supersede`: cancel older generations of a lineage across hosts.
+/// `POST /api/v1/exec/supersede`: cancel older generations of a lineage across hosts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SupersedeApiRequest {
     /// Repository identifier.
@@ -247,7 +247,7 @@ pub struct SupersedeApiRequest {
     pub task: Option<String>,
 }
 
-/// `POST /api/v1/oidc/exchange`: trade a GitHub Actions token for a Cachette token.
+/// `POST /api/v1/auth/oidc`: trade a GitHub Actions token for a Cachette token.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OidcExchangeRequest {
     /// The raw JWT issued by GitHub Actions.
@@ -313,7 +313,7 @@ mod tests {
 
     fn lineage() -> LineageSpec {
         LineageSpec {
-            repo: "mediavee/boat2".to_owned(),
+            repo: "example/demo-repo".to_owned(),
             lineage: "pr-42".to_owned(),
             task: "test".to_owned(),
             generation: 3,
@@ -368,7 +368,7 @@ mod tests {
                 cmd: vec!["cargo".to_owned(), "test".to_owned()],
                 ..TaskConfig::default()
             },
-            repo_root: PathBuf::from("/work/boat2"),
+            repo_root: PathBuf::from("/work/demo-repo"),
             env: BTreeMap::from([("A".to_owned(), "multi\nline".to_owned())]),
             lineage: Some(lineage()),
             no_cache: false,

@@ -1,4 +1,4 @@
-//! The `boat2` incident: PR jobs on a detached HEAD, generations and shared subscriptions.
+//! Detached HEAD rebase: PR jobs on a detached HEAD, generations and shared subscriptions.
 //! An old job is killed cleanly, and never another PR's job nor a newer generation.
 
 use std::process::Command;
@@ -49,7 +49,7 @@ fn generations_shared_actions_and_protected_refs() {
         "test",
         pure_task(&gated(&a_started, &a_release, &a_finished), TaskMode::Check),
     );
-    gen1.lineage = Some(lineage("boat2", "pr-42", "test", 1));
+    gen1.lineage = Some(lineage("demo-repo", "pr-42", "test", 1));
     let first = client.submit_job(gen1).unwrap();
     wait_for_file(&a_started);
 
@@ -65,7 +65,7 @@ fn generations_shared_actions_and_protected_refs() {
         "test",
         pure_task(&gated(&b_started, &b_release, &b_finished), TaskMode::Check),
     );
-    gen2.lineage = Some(lineage("boat2", "pr-42", "test", 2));
+    gen2.lineage = Some(lineage("demo-repo", "pr-42", "test", 2));
     let second = client.submit_job(gen2.clone()).unwrap();
     assert_ne!(first.job_id, second.job_id);
     wait_state(&client, first.job_id, JobState::Superseded);
@@ -81,13 +81,13 @@ fn generations_shared_actions_and_protected_refs() {
 
     // A delayed event of generation 0 kills nothing and is refused.
     let stale = client
-        .supersede(lineage("boat2", "pr-42", "test", 0))
+        .supersede(lineage("demo-repo", "pr-42", "test", 0))
         .unwrap();
     assert!(stale.stale && stale.cancelled_jobs.is_empty() && stale.removed_subscriptions == 0);
     let late = client
         .submit_job({
             let mut late = gen2;
-            late.lineage = Some(lineage("boat2", "pr-42", "test", 0));
+            late.lineage = Some(lineage("demo-repo", "pr-42", "test", 0));
             late
         })
         .unwrap_err();
@@ -106,7 +106,7 @@ fn generations_shared_actions_and_protected_refs() {
         "test",
         pure_task(&gated(&b_started, &b_release, &b_finished), TaskMode::Check),
     );
-    shared.lineage = Some(lineage("boat2", "pr-67", "test", 1));
+    shared.lineage = Some(lineage("demo-repo", "pr-67", "test", 1));
     let joined = client.submit_job(shared).unwrap();
     assert_eq!(
         joined.job_id, second.job_id,
@@ -115,7 +115,7 @@ fn generations_shared_actions_and_protected_refs() {
 
     // Superseding PR #42 does not kill the job while PR #67 still waits for it.
     let moved_on = client
-        .supersede(lineage("boat2", "pr-42", "test", 3))
+        .supersede(lineage("demo-repo", "pr-42", "test", 3))
         .unwrap();
     assert_eq!(moved_on.removed_subscriptions, 1);
     assert!(
@@ -131,7 +131,7 @@ fn generations_shared_actions_and_protected_refs() {
 
     // Once the last subscriber leaves, it is killed.
     let last = client
-        .supersede(lineage("boat2", "pr-67", "test", 2))
+        .supersede(lineage("demo-repo", "pr-67", "test", 2))
         .unwrap();
     assert_eq!(last.cancelled_jobs, [second.job_id]);
     wait_state(&client, second.job_id, JobState::Superseded);
@@ -151,13 +151,15 @@ fn generations_shared_actions_and_protected_refs() {
         shell_task(&gated(&m_started, &m_release, &m_finished), TaskMode::Run),
     );
     main_run.lineage = Some({
-        let mut l = lineage("boat2", "main", "ci", 1);
+        let mut l = lineage("demo-repo", "main", "ci", 1);
         l.protected_ref = true;
         l
     });
     let protected = client.submit_job(main_run).unwrap();
     wait_for_file(&m_started);
-    let outcome = client.supersede(lineage("boat2", "main", "ci", 2)).unwrap();
+    let outcome = client
+        .supersede(lineage("demo-repo", "main", "ci", 2))
+        .unwrap();
     assert_eq!(
         (outcome.removed_subscriptions, outcome.cancelled_jobs.len()),
         (0, 0)
@@ -192,7 +194,7 @@ fn watch_head_retires_the_subscription_when_a_detached_head_moves() {
         "test",
         shell_task(&gated(&started, &release, &finished), TaskMode::Run),
     );
-    spec.lineage = Some(lineage("boat2", "pr-9", "test", 1));
+    spec.lineage = Some(lineage("demo-repo", "pr-9", "test", 1));
     spec.watch_head = true;
     let running = client.submit_job(spec).unwrap();
     wait_for_file(&started);

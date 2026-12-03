@@ -4,8 +4,6 @@
 //! The modules are `cfg(test)` so that clippy's `allow-unwrap-in-tests` covers the helpers.
 
 #[cfg(test)]
-mod boat2;
-#[cfg(test)]
 mod common;
 #[cfg(test)]
 mod crash;
@@ -15,5 +13,7 @@ mod flaky;
 mod outputs;
 #[cfg(test)]
 mod snapshot_aba;
+#[cfg(test)]
+mod supersede;
 #[cfg(test)]
 mod wait_attach;
