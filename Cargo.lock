@@ -290,6 +290,7 @@ name = "cachette-cli"
 version = "2.0.0-alpha.1"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "bytesize",
  "cachette-core",
  "cachette-exec",
@@ -297,6 +298,7 @@ dependencies = [
  "cachette-store",
  "clap",
  "mimalloc",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
@@ -305,6 +307,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "ureq",
+ "uuid",
 ]
 
 [[package]]

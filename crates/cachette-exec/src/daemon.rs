@@ -341,8 +341,11 @@ impl Daemon {
         let id = inner.jobs.iter().find_map(|(id, job)| {
             (!job.is_terminal()
                 && job.record.expected_fingerprint == Some(fingerprint)
-                && !job.record.spec.no_cache)
-                .then_some(*id)
+                && !job.record.spec.no_cache
+                // The guardian writes `exit.json` before the next tick marks the job done: joining
+                // it then would hand back a result whose outputs nobody restores.
+                && !self.layout.job(*id).exit.exists())
+            .then_some(*id)
         })?;
         let job = inner.jobs.get_mut(&id)?;
         job.subs.push(subscription.clone());

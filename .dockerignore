@@ -1,0 +1,6 @@
+# The image builds from the workspace manifests and sources only.
+*
+!Cargo.toml
+!Cargo.lock
+!crates/
+**/target

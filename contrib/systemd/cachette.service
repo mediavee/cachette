@@ -1,0 +1,73 @@
+# Hardened unit for `cachette serve`, with the binary installed at /usr/local/bin/cachette.
+#
+#   install -m 0644 contrib/systemd/cachette.service /etc/systemd/system/
+#   install -d /etc/cachette
+#   install -m 0600 contrib/cachette-server.example.toml /etc/cachette/cachette.toml   # then edit it
+#   systemctl enable --now cachette
+#
+# Needs systemd 247 or later (LoadCredential and the %d specifier).
+
+[Unit]
+Description=cachette build cache server
+Documentation=https://github.com/mediavee/cachette
+After=network.target
+
+[Service]
+# `exec` reports a missing or non-executable binary as a failed start.
+Type=exec
+ExecStart=/usr/local/bin/cachette serve --config %d/cachette.toml
+
+# The file holds token secrets, so it stays root-only (0600): systemd reads it as root and
+# hands the service a private copy only its dynamic user can open.
+LoadCredential=cachette.toml:/etc/cachette/cachette.toml
+# Settings that belong in the environment (CACHETTE_LISTEN, CACHETTE_TOKENS, ...). Optional.
+EnvironmentFile=-/etc/cachette/cachette.env
+# For TLS, hand the service its certificate the same way and point `tls` at %d/tls.pem and
+# %d/tls.key:
+#LoadCredential=tls.pem:/etc/cachette/tls.pem
+#LoadCredential=tls.key:/etc/cachette/tls.key
+
+# SIGTERM is the clean stop: no new connections, in-flight requests get up to 30 s to finish.
+KillSignal=SIGTERM
+TimeoutStopSec=1min
+# A clean stop exits 0 and stays stopped; a crash or a startup refusal is retried.
+Restart=on-failure
+RestartSec=2s
+LimitNOFILE=65536
+
+# The cache lives in /var/lib/cachette (`data_dir`), the only path the service can write.
+DynamicUser=yes
+StateDirectory=cachette
+StateDirectoryMode=0700
+UMask=0077
+
+# Sandbox.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+# Logs go to stderr, which journald hands over as an inherited descriptor.
+RestrictAddressFamilies=AF_INET AF_INET6
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

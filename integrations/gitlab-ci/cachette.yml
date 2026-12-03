@@ -1,0 +1,62 @@
+# GitLab CI template for cachette.
+#
+#   include:
+#     - remote: https://raw.githubusercontent.com/mediavee/cachette/v2/integrations/gitlab-ci/cachette.yml
+#
+#   variables:
+#     CACHETTE_VERSION: "2.0.0"
+#     CACHETTE_SERVER: "https://cache.example.com"
+#     # CACHETTE_TOKEN: a masked, protected CI/CD variable (Settings > CI/CD > Variables).
+#
+#   test:
+#     extends: .cachette
+#     script:
+#       - cachette exec test
+#
+# GitLab has no OIDC policy on the server side yet: the credential is a static token. Give
+# protected branches a `blessed` token and the other pipelines a `swarm` one, by scoping the
+# variable to protected refs, so a merge request can never write what the default branch reads.
+
+variables:
+  CACHETTE_VERSION: ""
+  CACHETTE_SERVER: ""
+  # Short on purpose: the daemon socket lives in it, and Unix socket paths are limited to ~100 bytes.
+  CACHETTE_STATE_DIR: /tmp/cachette-state
+  CACHETTE_REPO: $CI_PROJECT_PATH
+  CACHETTE_LINEAGE: $CI_COMMIT_REF_SLUG
+  CACHETTE_GEN: $CI_PIPELINE_IID
+  CACHETTE_REF: $CI_COMMIT_REF_NAME
+
+.cachette-install:
+  script:
+    - |
+      bin_dir="${CACHETTE_BIN_DIR:-$HOME/.local/bin}"
+      # A subshell: `set -eu` must not leak into the lines of the job that follow.
+      (
+        set -eu
+        : "${CACHETTE_VERSION:?set CACHETTE_VERSION to a release such as 2.0.0}"
+        : "${CACHETTE_SERVER:?set CACHETTE_SERVER to the URL of the cache}"
+        case "$(uname -s)-$(uname -m)" in
+          Linux-x86_64) target=x86_64-unknown-linux-musl ;;
+          Linux-aarch64|Linux-arm64) target=aarch64-unknown-linux-musl ;;
+          Darwin-arm64) target=aarch64-apple-darwin ;;
+          *) echo "no cachette release for $(uname -sm)" >&2; exit 1 ;;
+        esac
+        version="${CACHETTE_VERSION#v}"
+        repo=https://github.com/mediavee/cachette
+        name="cachette-$version-$target"
+        dir="$(mktemp -d)"
+        curl -fsSL --retry 3 -o "$dir/$name.tar.gz" "$repo/releases/download/v$version/$name.tar.gz"
+        curl -fsSL --retry 3 -o "$dir/SHA256SUMS" "$repo/releases/download/v$version/SHA256SUMS"
+        (cd "$dir" && grep " $name.tar.gz\$" SHA256SUMS > check.sha256 \
+          && { sha256sum -c check.sha256 2>/dev/null || shasum -a 256 -c check.sha256; })
+        tar -xzf "$dir/$name.tar.gz" -C "$dir"
+        mkdir -p "$bin_dir"
+        cp "$dir/$name/cachette" "$bin_dir/cachette"
+      )
+      export PATH="$bin_dir:$PATH"
+      cachette --version
+
+.cachette:
+  before_script:
+    - !reference [.cachette-install, script]

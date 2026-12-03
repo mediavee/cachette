@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, v2]
   pull_request:
 
 permissions:
@@ -27,9 +27,9 @@ jobs:
       - uses: actions/checkout@v7
       - run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
 
   deny:
     runs-on: ubuntu-latest
@@ -39,7 +39,7 @@ jobs:
         with:
           command: check
 
-  rust-version:
+  msrv:
     name: build on the declared rust-version
     runs-on: ubuntu-latest
     steps:
@@ -48,17 +48,31 @@ jobs:
         run: echo "version=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)" >> "$GITHUB_OUTPUT"
       - run: rustup toolchain install ${{ steps.msrv.outputs.version }} --profile minimal
       - uses: Swatinem/rust-cache@v2
-      - run: cargo +${{ steps.msrv.outputs.version }} check --locked --all-targets
+      - run: cargo +${{ steps.msrv.outputs.version }} check --workspace --locked --all-targets
 
   musl:
     name: musl build and tests
     runs-on: ubuntu-latest
+    env:
+      # cc-rs would otherwise look for a `x86_64-linux-musl-gcc` that musl-tools does not install:
+      # the C of mimalloc, ring and SQLite must be compiled against musl, not glibc.
+      CC_x86_64_unknown_linux_musl: musl-gcc
     steps:
       - uses: actions/checkout@v7
       - run: sudo apt-get update && sudo apt-get install -y musl-tools
       - run: rustup toolchain install stable --profile minimal --target x86_64-unknown-linux-musl
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --target x86_64-unknown-linux-musl
+      # The binary the end-to-end tests drive is the one that ships: static, with mimalloc.
+      - run: cargo test --workspace --target x86_64-unknown-linux-musl
+
+  image:
+    name: container image builds
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build -t cachette:ci .
+      # The image has no shell: running it is the only way to see it starts.
+      - run: docker run --rm cachette:ci --version
 
   public:
     name: public repo hygiene
@@ -68,17 +82,8 @@ jobs:
       # The design notes behind this repo are not public: a reference to them is a dead end for
       # every reader, so a comment states its reason instead.
       - run: |
-          if git grep -nIP '\bD[0-9]{1,2}\b' -- . ':!Cargo.lock' ':!bench/results' \
-             || git grep -nIi 'chan[t]ier' -- . ':!bench/results'; then
+          if git grep -nIP '\bD[0-9]{1,2}\b' -- . ':!Cargo.lock' \
+             || git grep -nIi 'chan[t]ier' -- .; then
             echo "::error::reference to private design notes: state the reason in place"
             exit 1
           fi
-
-  bench-image:
-    name: bench image builds
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      # The bench builds cachette from source through its own ignore file; nothing else
-      # builds this image, so a change to the release image context can break it unseen.
-      - run: docker build -f bench/cachette.Dockerfile -t cachette-bench .
