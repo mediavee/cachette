@@ -132,6 +132,11 @@ EOF
   local port=43199
   SCCACHE_SERVER_PORT="$port" sccache --stop-server >/dev/null 2>&1 || true
 
+  local before_count=0
+  if [ -d "$WORK/data/tenants/demo/blessed" ]; then
+    before_count="$(find "$WORK/data/tenants/demo/blessed" -type f | wc -l | tr -d ' ')"
+  fi
+
   # Warmup write as blessed
   SCCACHE_SERVER_PORT="$port" \
   SCCACHE_WEBDAV_ENDPOINT="$ADDR/sccache" \
@@ -142,7 +147,26 @@ EOF
   CARGO_INCREMENTAL=0 \
   CARGO_TARGET_DIR="$WORK/target-a" \
   cargo build --manifest-path "$WORK/rs/Cargo.toml" >/dev/null 2>&1
+
+  # sccache uploads compiled artifacts asynchronously in its daemon after rustc exits:
+  # wait until the new blessed object lands on disk before stopping the warmup daemon.
+  local after_count="$before_count"
+  for _ in $(seq 100); do
+    if [ -d "$WORK/data/tenants/demo/blessed" ]; then
+      after_count="$(find "$WORK/data/tenants/demo/blessed" -type f | wc -l | tr -d ' ')"
+    fi
+    [ "$after_count" -gt "$before_count" ] && break
+    sleep 0.1
+  done
+  local warmup_stats
+  warmup_stats="$(SCCACHE_SERVER_PORT="$port" sccache --show-stats 2>&1 || true)"
   SCCACHE_SERVER_PORT="$port" sccache --stop-server >/dev/null 2>&1 || true
+  if [ "$after_count" -le "$before_count" ]; then
+    echo "FAIL: sccache warmup did not publish a blessed object" >&2
+    echo "$warmup_stats" >&2
+    cat "$WORK/server.stderr" >&2 || true
+    exit 1
+  fi
 
   # Cold second target dir reading as swarm (no local disk cache, webdav only)
   SCCACHE_SERVER_PORT="$port" \
@@ -161,6 +185,10 @@ EOF
   hits="$(echo "$stats" | awk '/Cache hits[[:space:]]+[0-9]+/{print $NF; exit}')"
   if [ -z "$hits" ] || [ "$hits" -lt 1 ]; then
     echo "FAIL: expected >= 1 sccache remote cache hit, got: $stats" >&2
+    echo "--- warmup stats ---" >&2
+    echo "$warmup_stats" >&2
+    echo "--- server stderr ---" >&2
+    cat "$WORK/server.stderr" >&2 || true
     exit 1
   fi
   echo "PASS: sccache remote cache hits = $hits"
