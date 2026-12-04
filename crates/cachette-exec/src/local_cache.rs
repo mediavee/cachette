@@ -26,6 +26,7 @@ use uuid::Uuid;
 use crate::error::ExecError;
 use crate::fsutil::{
     FileLock, now_epoch_ms, read_json, read_json_opt, remove_any, write_json_atomic,
+    write_json_durable,
 };
 use crate::layout::StateLayout;
 
@@ -153,8 +154,8 @@ impl LocalCache {
             .join(format!(".tmp-{}", Uuid::now_v7().simple()));
         fs::create_dir_all(&staging).map_err(ExecError::io(&staging))?;
         let stored = (|| {
-            write_json_atomic(&staging.join("verdict.json"), entry.verdict)?;
-            write_json_atomic(&staging.join("manifest.json"), &scrub(entry.manifest))?;
+            write_json_durable(&staging.join("verdict.json"), entry.verdict)?;
+            write_json_durable(&staging.join("manifest.json"), &scrub(entry.manifest))?;
             if let Some(archive) = entry.outputs {
                 let dest = staging.join("outputs.tar.zst");
                 if fs::rename(archive, &dest).is_err() {

@@ -1,11 +1,12 @@
 //! `cachette.toml` (per repository) and `host.toml` (per machine).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 use globset::{Glob, GlobBuilder, GlobSetBuilder};
 use serde::de::{self, Visitor};
@@ -177,6 +178,9 @@ pub struct TaskConfig {
     pub env: Vec<String>,
     /// Environment variables like `env` whose values are redacted in diagnostics.
     pub sensitive_env: Vec<String>,
+    /// Environment variables forwarded to the task without affecting the action key
+    /// (for example `PATH`, `HOME`, `CARGO_HOME`, `TMPDIR`).
+    pub passthrough_env: Vec<String>,
     /// Named commands whose output is hashed into the key (for example `rustc --version`).
     pub probes: BTreeMap<String, Vec<String>>,
     /// Name of the host slot pool the task takes capacity from.
@@ -208,6 +212,7 @@ impl Default for TaskConfig {
             outputs: Vec::new(),
             env: Vec::new(),
             sensitive_env: Vec::new(),
+            passthrough_env: Vec::new(),
             probes: BTreeMap::new(),
             slot: "default".to_owned(),
             weight_cores: 1,
@@ -255,12 +260,37 @@ impl TaskConfig {
                 }
             }
         }
-        for var in self.env.iter().chain(&self.sensitive_env) {
+        for var in self
+            .env
+            .iter()
+            .chain(&self.sensitive_env)
+            .chain(&self.passthrough_env)
+        {
             if !is_env_name(var) {
                 return Err(invalid(&format!(
                     "{var:?} is not a valid environment variable name"
                 )));
             }
+        }
+        let hashed: HashSet<&str> = self
+            .env
+            .iter()
+            .chain(&self.sensitive_env)
+            .map(String::as_str)
+            .collect();
+        if let Some(var) = self.env.iter().find(|var| self.sensitive_env.contains(var)) {
+            return Err(invalid(&format!(
+                "variable {var:?} cannot appear in both `env` and `sensitive_env`"
+            )));
+        }
+        if let Some(var) = self
+            .passthrough_env
+            .iter()
+            .find(|var| hashed.contains(var.as_str()))
+        {
+            return Err(invalid(&format!(
+                "variable {var:?} cannot appear in both `passthrough_env` and `env`/`sensitive_env`"
+            )));
         }
         for (probe, argv) in &self.probes {
             if probe.is_empty() || argv.first().is_none_or(String::is_empty) {
@@ -399,25 +429,43 @@ fn read_file(path: &Path) -> Result<String, CoreError> {
 
 /// The per-machine file `~/.config/cachette/host.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 pub struct HostConfig {
     /// Stable name of this machine, hashed into non-shared action keys.
+    #[serde(default = "detect_host_id")]
     pub host_id: String,
     /// CPU cores the supervisor may hand out.
+    #[serde(default = "detect_max_cores")]
     pub max_cores: u32,
     /// Memory the supervisor may hand out, in MiB.
+    #[serde(default = "default_mem_mib")]
     pub max_mem_mib: u64,
     /// Capacity of each named slot pool, in weight units.
+    #[serde(default = "default_slots")]
     pub slots: BTreeMap<String, u32>,
     /// Where jobs, logs, the lock files and the local action cache live.
+    #[serde(default = "detect_state_dir")]
     pub state_dir: PathBuf,
     /// Size cap of the local action cache.
+    #[serde(default = "default_local_cache_max_bytes")]
     pub local_cache_max_bytes: u64,
     /// Seconds between SIGTERM and SIGKILL of a cancelled job.
+    #[serde(default = "default_grace_period_secs")]
     pub grace_period_secs: u64,
+    /// How long finished job directories (`jobs/<id>`) stay on disk before pruning, in seconds.
+    #[serde(default = "default_job_retention_secs")]
+    pub job_retention_secs: u64,
+    /// Maximum number of finished job directories kept on disk.
+    #[serde(default = "default_max_retained_jobs")]
+    pub max_retained_jobs: usize,
+    /// Maximum uncompressed size accepted when restoring a `build` outputs archive, in bytes.
+    #[serde(default = "default_max_extract_bytes")]
+    pub max_extract_bytes: u64,
     /// Default cache server URL.
+    #[serde(default)]
     pub server_url: Option<String>,
     /// File holding the server token.
+    #[serde(default)]
     pub token_file: Option<PathBuf>,
 }
 
@@ -429,8 +477,46 @@ impl Default for HostConfig {
 
 const DEFAULT_LOCAL_CACHE_MAX_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 const DEFAULT_GRACE_PERIOD_SECS: u64 = 10;
+const DEFAULT_JOB_RETENTION_SECS: u64 = 7 * 24 * 3600;
+const DEFAULT_MAX_RETAINED_JOBS: usize = 512;
+const DEFAULT_MAX_EXTRACT_BYTES: u64 = 512 * 1024 * 1024;
 /// Used when the memory of the machine cannot be read.
 const FALLBACK_MEM_MIB: u64 = 4096;
+
+fn detect_max_cores() -> u32 {
+    std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .try_into()
+        .unwrap_or(u32::MAX)
+}
+
+fn default_mem_mib() -> u64 {
+    detect_mem_mib().unwrap_or(FALLBACK_MEM_MIB)
+}
+
+fn default_slots() -> BTreeMap<String, u32> {
+    BTreeMap::from([("default".to_owned(), detect_max_cores())])
+}
+
+const fn default_local_cache_max_bytes() -> u64 {
+    DEFAULT_LOCAL_CACHE_MAX_BYTES
+}
+
+const fn default_grace_period_secs() -> u64 {
+    DEFAULT_GRACE_PERIOD_SECS
+}
+
+const fn default_job_retention_secs() -> u64 {
+    DEFAULT_JOB_RETENTION_SECS
+}
+
+const fn default_max_retained_jobs() -> usize {
+    DEFAULT_MAX_RETAINED_JOBS
+}
+
+const fn default_max_extract_bytes() -> u64 {
+    DEFAULT_MAX_EXTRACT_BYTES
+}
 
 impl HostConfig {
     /// A configuration derived from this machine: one `default` slot pool covering all cores.
@@ -438,18 +524,18 @@ impl HostConfig {
     /// Probing is best effort and never fails: memory falls back to 4 GiB and the host id to
     /// `localhost` when the machine cannot be queried.
     pub fn default_detected() -> Self {
-        let max_cores = std::thread::available_parallelism()
-            .map_or(1, std::num::NonZeroUsize::get)
-            .try_into()
-            .unwrap_or(u32::MAX);
+        let max_cores = detect_max_cores();
         Self {
             host_id: detect_host_id(),
             max_cores,
-            max_mem_mib: detect_mem_mib().unwrap_or(FALLBACK_MEM_MIB),
+            max_mem_mib: default_mem_mib(),
             slots: BTreeMap::from([("default".to_owned(), max_cores)]),
             state_dir: detect_state_dir(),
             local_cache_max_bytes: DEFAULT_LOCAL_CACHE_MAX_BYTES,
             grace_period_secs: DEFAULT_GRACE_PERIOD_SECS,
+            job_retention_secs: DEFAULT_JOB_RETENTION_SECS,
+            max_retained_jobs: DEFAULT_MAX_RETAINED_JOBS,
+            max_extract_bytes: DEFAULT_MAX_EXTRACT_BYTES,
             server_url: None,
             token_file: None,
         }
@@ -494,6 +580,12 @@ impl HostConfig {
         if self.state_dir.as_os_str().is_empty() {
             return Err(invalid("`state_dir` must not be empty"));
         }
+        if self.max_retained_jobs == 0 {
+            return Err(invalid("`max_retained_jobs` must be at least 1"));
+        }
+        if self.max_extract_bytes == 0 {
+            return Err(invalid("`max_extract_bytes` must be at least 1"));
+        }
         Ok(())
     }
 }
@@ -505,21 +597,22 @@ fn first_line(bytes: &[u8]) -> Option<String> {
 }
 
 fn detect_host_id() -> String {
-    if let Some(name) = fs::read("/etc/hostname")
-        .ok()
-        .and_then(|bytes| first_line(&bytes))
-    {
+    let uname = rustix::system::uname();
+    if let Some(name) = first_line(uname.nodename().to_bytes()) {
         return name;
     }
-    Command::new("hostname")
-        .output()
+    fs::read("/etc/hostname")
         .ok()
-        .filter(|out| out.status.success())
-        .and_then(|out| first_line(&out.stdout))
+        .and_then(|bytes| first_line(&bytes))
         .unwrap_or_else(|| "localhost".to_owned())
 }
 
 fn detect_mem_mib() -> Option<u64> {
+    static MEM_MIB: OnceLock<Option<u64>> = OnceLock::new();
+    *MEM_MIB.get_or_init(probe_mem_mib)
+}
+
+fn probe_mem_mib() -> Option<u64> {
     if let Ok(meminfo) = fs::read_to_string("/proc/meminfo") {
         let kib: u64 = meminfo
             .lines()
@@ -599,7 +692,8 @@ mod tests {
             inputs = ["src/**/*.rs", "Cargo.toml"]
             env = ["RUSTFLAGS"]
             sensitive_env = ["API_TOKEN"]
-            slot = "build-large"
+            passthrough_env = ["PATH", "HOME"]
+            slot = "heavy"
             weight_cores = 4
             weight_mem_mib = 8192
             isolated = true
@@ -709,6 +803,10 @@ mod tests {
             "[tasks.a]\ncmd = [\"x\"]\nweight_cores = 0",
             "[tasks.a]\ncmd = [\"x\"]\nenv = [\"1BAD\"]",
             "[tasks.a]\ncmd = [\"x\"]\nsensitive_env = [\"A=B\"]",
+            "[tasks.a]\ncmd = [\"x\"]\npassthrough_env = [\"1BAD\"]",
+            "[tasks.a]\ncmd = [\"x\"]\nenv = [\"A\"]\nsensitive_env = [\"A\"]",
+            "[tasks.a]\ncmd = [\"x\"]\nenv = [\"A\"]\npassthrough_env = [\"A\"]",
+            "[tasks.a]\ncmd = [\"x\"]\nsensitive_env = [\"A\"]\npassthrough_env = [\"A\"]",
             "[tasks.a]\ncmd = [\"x\"]\n[tasks.a.probes]\nv = []",
             "[tasks.a]\ncmd = [\"x\"]\ninputs = [\"src/[\"]",
             "protected_refs = [\"[\"]",
@@ -757,12 +855,14 @@ mod tests {
     #[test]
     fn host_toml_overrides_and_validates() {
         let host = HostConfig::from_toml_str(
-            "host_id = \"ci1\"\nmax_cores = 8\nmax_mem_mib = 16384\n[slots]\nbuild-large = 1\ndefault = 4\n",
+            "host_id = \"runner-1\"\nmax_cores = 8\nmax_mem_mib = 16384\n[slots]\nheavy = 1\ndefault = 4\n",
         )
         .unwrap();
-        assert_eq!(host.host_id, "ci1");
+        assert_eq!(host.host_id, "runner-1");
         assert_eq!(host.slots.len(), 2);
         assert!(HostConfig::from_toml_str("max_cores = 0").is_err());
+        assert!(HostConfig::from_toml_str("max_retained_jobs = 0").is_err());
+        assert!(HostConfig::from_toml_str("max_extract_bytes = 0").is_err());
         assert!(HostConfig::from_toml_str("[slots]\ndefault = 0").is_err());
         assert!(HostConfig::from_toml_str("[slots]").is_err());
         assert!(HostConfig::from_toml_str("typo = 1").is_err());

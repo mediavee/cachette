@@ -21,22 +21,42 @@ pub(crate) fn now_epoch_ms() -> u64 {
 }
 
 /// Writes `value` next to `path` and renames it into place, so readers never see a torn file.
+///
+/// Uses POSIX atomic rename without `fsync`: suitable for ephemeral supervisor state (`job.json`,
+/// `meta.json`, `exit.json`, duration stats) that only needs cross-process visibility on a live OS.
 pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), ExecError> {
     let bytes = serde_json::to_vec_pretty(value).map_err(ExecError::json(path))?;
     write_bytes_atomic(path, &bytes)
 }
 
+/// Like [`write_json_atomic`], plus `sync_all` before rename for persistent local cache entries.
+pub(crate) fn write_json_durable<T: Serialize>(path: &Path, value: &T) -> Result<(), ExecError> {
+    let bytes = serde_json::to_vec_pretty(value).map_err(ExecError::json(path))?;
+    write_atomic_with_mode(path, &bytes, 0o666, SyncMode::Durable)
+}
+
 /// Like [`write_json_atomic`], for a file that may hold secrets: readable by its owner only.
 pub(crate) fn write_json_private<T: Serialize>(path: &Path, value: &T) -> Result<(), ExecError> {
     let bytes = serde_json::to_vec_pretty(value).map_err(ExecError::json(path))?;
-    write_atomic_with_mode(path, &bytes, 0o600)
+    write_atomic_with_mode(path, &bytes, 0o600, SyncMode::Atomic)
 }
 
 pub(crate) fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), ExecError> {
-    write_atomic_with_mode(path, bytes, 0o666)
+    write_atomic_with_mode(path, bytes, 0o666, SyncMode::Atomic)
 }
 
-fn write_atomic_with_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<(), ExecError> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SyncMode {
+    Atomic,
+    Durable,
+}
+
+fn write_atomic_with_mode(
+    path: &Path,
+    bytes: &[u8],
+    mode: u32,
+    sync: SyncMode,
+) -> Result<(), ExecError> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let name = path
         .file_name()
@@ -49,7 +69,9 @@ fn write_atomic_with_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<(), Ex
             .mode(mode)
             .open(&tmp)?;
         file.write_all(bytes)?;
-        file.sync_all()?;
+        if sync == SyncMode::Durable {
+            file.sync_all()?;
+        }
         fs::rename(&tmp, path)
     })();
     result.map_err(|e| {

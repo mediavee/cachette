@@ -33,11 +33,26 @@ pub(crate) fn signal_group(pgid: u32, signal: Signal) {
     }
 }
 
-/// An opaque token that changes when the pid is reused: the start time as `ps` prints it.
+/// An opaque token that changes when the pid is reused.
+///
+/// On Linux this reads field 22 (`starttime`) of `/proc/<pid>/stat` with zero subprocesses;
+/// elsewhere it falls back to `ps -o lstart=`.
 pub(crate) fn start_token(pid: u32) -> Option<String> {
+    if let Some(token) = proc_start_time(pid) {
+        return Some(token);
+    }
     let out = ps_start_time(pid).output().ok()?;
     let token = String::from_utf8_lossy(&out.stdout).trim().to_owned();
     (out.status.success() && !token.is_empty()).then_some(token)
+}
+
+fn proc_start_time(pid: u32) -> Option<String> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // Field 2 (`comm`) may contain spaces and parentheses, so slice after the last `)`.
+    let after_comm = stat.rsplit_once(')')?.1;
+    // Field 3 (`state`) is index 0 after `)`, so field 22 (`starttime`) is index 19.
+    let ticks = after_comm.split_whitespace().nth(19)?;
+    (!ticks.is_empty()).then(|| format!("proc:{ticks}"))
 }
 
 fn ps_start_time(pid: u32) -> Command {

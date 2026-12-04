@@ -434,7 +434,7 @@ mod tests {
             ("cwd", |m| m.rel_cwd = "sub".to_owned()),
             ("outputs", |m| m.outputs.push("extra".to_owned())),
             ("os", |m| m.platform.os = "macos".to_owned()),
-            ("host", |m| m.platform.host_id = Some("ci1".to_owned())),
+            ("host", |m| m.platform.host_id = Some("runner-1".to_owned())),
             ("libc", |m| m.platform.libc = None),
             ("env value", |m| {
                 m.env.insert("RUSTFLAGS".to_owned(), String::new());
@@ -578,7 +578,7 @@ mod tests {
             stdout_tail: "ok".to_owned(),
             stderr_tail: String::new(),
             outputs_hash: Some(ContentHash::of(b"out")),
-            produced_by_host: "ci1".to_owned(),
+            produced_by_host: "runner-1".to_owned(),
             created_at_epoch_s: 1_700_000_000,
             is_flaky: false,
         };

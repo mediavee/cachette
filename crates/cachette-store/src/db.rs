@@ -94,7 +94,28 @@ fn entry(row: &Row<'_>) -> rusqlite::Result<IndexedEntry> {
     })
 }
 
-const ENTRY_COLUMNS: &str = "tenant, tier, key_hash, version, size, expires_at, last_hit";
+const FIND_SQL: &str = "SELECT tenant, tier, key_hash, version, size, expires_at, last_hit \
+                        FROM entries WHERE tenant=?1 AND tier=?2 AND key_hash=?3";
+const ALL_SQL: &str =
+    "SELECT tenant, tier, key_hash, version, size, expires_at, last_hit FROM entries";
+const CANDIDATES_SQL: &str = "SELECT tenant, tier, key_hash, version, size, expires_at, last_hit \
+                              FROM entries WHERE tenant=?1 AND tier='swarm' AND author=?2 AND created_at<=?3";
+const VICTIM_SQL: &str = "SELECT tenant, tier, key_hash, version, size, expires_at, last_hit \
+                          FROM entries WHERE tenant=?1 AND tier=?2 \
+                          AND (SELECT size FROM tier_bytes WHERE tenant=?1 AND tier=?2) > ?3 \
+                          ORDER BY last_hit ASC, rowid ASC LIMIT 1";
+const INSERT_SQL: &str = "INSERT INTO entries VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13) \
+                          ON CONFLICT (tenant, tier, key_hash) DO UPDATE SET \
+                            author=excluded.author, size=excluded.size, content_blake3=excluded.content_blake3, \
+                            meta_json=excluded.meta_json, created_at=excluded.created_at, \
+                            expires_at=excluded.expires_at, last_hit=excluded.last_hit, version=excluded.version";
+const DELETE_SQL: &str =
+    "DELETE FROM entries WHERE tenant=?1 AND tier=?2 AND key_hash=?3 AND version=?4";
+const TIER_BYTES_SQL: &str = "SELECT size FROM tier_bytes WHERE tenant=?1 AND tier=?2";
+const QUOTA_USED_SQL: &str = "SELECT COALESCE(SUM(size), 0) FROM entries \
+                              WHERE tenant=?1 AND tier='swarm' AND author=?2 AND expires_at>?3";
+const CAN_EVICT_SQL: &str = "SELECT EXISTS(SELECT 1 FROM entries WHERE tenant=?1 AND tier=?2 AND key_hash=?3 AND version=?4 \
+                             AND last_hit=?5 AND (SELECT size FROM tier_bytes WHERE tenant=?1 AND tier=?2) > ?6)";
 
 type Author = (TenantId, AuthorId);
 
@@ -182,20 +203,15 @@ impl Db {
 
     pub(crate) fn all(&self) -> Result<Vec<IndexedEntry>, StoreError> {
         let index = self.lock()?;
-        let mut stmt = index
-            .conn
-            .prepare(&format!("SELECT {ENTRY_COLUMNS} FROM entries"))?;
+        let mut stmt = index.conn.prepare_cached(ALL_SQL)?;
         Ok(stmt.query_map([], entry)?.collect::<Result<_, _>>()?)
     }
 
     pub(crate) fn find(&self, id: &EntryId) -> Result<Option<IndexedEntry>, StoreError> {
         let index = self.lock()?;
-        let sql = format!(
-            "SELECT {ENTRY_COLUMNS} FROM entries WHERE tenant=?1 AND tier=?2 AND key_hash=?3"
-        );
-        Ok(index
-            .conn
-            .query_row(&sql, params![id.tenant, id.tier, id.hash], entry)
+        let mut stmt = index.conn.prepare_cached(FIND_SQL)?;
+        Ok(stmt
+            .query_row(params![id.tenant, id.tier, id.hash], entry)
             .optional()?)
     }
 
@@ -206,10 +222,7 @@ impl Db {
         cutoff: u64,
     ) -> Result<Vec<IndexedEntry>, StoreError> {
         let index = self.lock()?;
-        let sql = format!(
-            "SELECT {ENTRY_COLUMNS} FROM entries WHERE tenant=?1 AND tier='swarm' AND author=?2 AND created_at<=?3"
-        );
-        let mut stmt = index.conn.prepare(&sql)?;
+        let mut stmt = index.conn.prepare_cached(CANDIDATES_SQL)?;
         Ok(stmt
             .query_map(
                 params![tenant.as_str(), author.as_str(), integer(cutoff)?],
@@ -224,9 +237,13 @@ impl Db {
         limit: u64,
     ) -> Result<Quota<'_>, StoreError> {
         let mut index = self.lock()?;
-        let used: u64 = index.conn.query_row(
-            "SELECT COALESCE(SUM(size), 0) FROM entries WHERE tenant=?1 AND tier='swarm' AND author=?2 AND expires_at>?3",
-            params![req.tenant.as_str(), req.author.as_str(), integer(epoch_secs())?], |row| unsigned(row, 0),
+        let used: u64 = index.conn.prepare_cached(QUOTA_USED_SQL)?.query_row(
+            params![
+                req.tenant.as_str(),
+                req.author.as_str(),
+                integer(epoch_secs())?
+            ],
+            |row| unsigned(row, 0),
         )?;
         let author = (req.tenant.clone(), req.author.clone());
         let next = index
@@ -246,6 +263,7 @@ impl Db {
         })
     }
 
+    /// Inserts or replaces an entry and returns whether its tier now exceeds `tier_limit`.
     pub(crate) fn insert(
         &self,
         id: &EntryId,
@@ -253,32 +271,46 @@ impl Db {
         meta: &EntryMeta,
         version: &str,
         quota: Option<&mut Quota<'_>>,
-    ) -> Result<(), StoreError> {
+        tier_limit: u64,
+    ) -> Result<bool, StoreError> {
         let json = serde_json::to_string(&meta.object)
             .map_err(|_| StoreError::InvalidInput("invalid metadata"))?;
         let mut index = self.lock()?;
-        index.conn.execute(
-            "INSERT INTO entries VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
-             ON CONFLICT (tenant, tier, key_hash) DO UPDATE SET
-               author=excluded.author, size=excluded.size, content_blake3=excluded.content_blake3,
-               meta_json=excluded.meta_json, created_at=excluded.created_at,
-               expires_at=excluded.expires_at, last_hit=excluded.last_hit, version=excluded.version",
-            params![id.tenant, id.tier, req.protocol.as_str(), id.hash, req.key.as_str(),
-                req.author.as_str(), integer(meta.size)?, meta.content_blake3.to_hex(), json, integer(meta.created_at)?,
-                meta.expires_at.map(integer).transpose()?, integer(hit_time())?, version],
-        )?;
+        index.conn.prepare_cached(INSERT_SQL)?.execute(params![
+            id.tenant,
+            id.tier,
+            req.protocol.as_str(),
+            id.hash,
+            req.key.as_str(),
+            req.author.as_str(),
+            integer(meta.size)?,
+            meta.content_blake3.to_hex(),
+            json,
+            integer(meta.created_at)?,
+            meta.expires_at.map(integer).transpose()?,
+            integer(hit_time())?,
+            version
+        ])?;
         if let Some(quota) = quota {
             quota.release(&mut index);
         }
-        Ok(())
+        let used: u64 = index
+            .conn
+            .prepare_cached(TIER_BYTES_SQL)?
+            .query_row(params![id.tenant, id.tier], |row| unsigned(row, 0))
+            .optional()?
+            .unwrap_or_default();
+        Ok(used > tier_limit)
     }
 
     pub(crate) fn delete(&self, candidate: &IndexedEntry) -> Result<bool, StoreError> {
         let EntryId { tenant, tier, hash } = &candidate.id;
-        Ok(self.lock()?.conn.execute(
-            "DELETE FROM entries WHERE tenant=?1 AND tier=?2 AND key_hash=?3 AND version=?4",
-            params![tenant, tier, hash, candidate.version],
-        )? != 0)
+        Ok(self
+            .lock()?
+            .conn
+            .prepare_cached(DELETE_SQL)?
+            .execute(params![tenant, tier, hash, candidate.version])?
+            != 0)
     }
 
     pub(crate) fn victim(
@@ -288,15 +320,9 @@ impl Db {
         max: u64,
     ) -> Result<Option<IndexedEntry>, StoreError> {
         let index = self.lock()?;
-        let sql = format!(
-            "SELECT {ENTRY_COLUMNS} FROM entries WHERE tenant=?1 AND tier=?2
-             AND (SELECT size FROM tier_bytes WHERE tenant=?1 AND tier=?2) > ?3
-             ORDER BY last_hit ASC, rowid ASC LIMIT 1"
-        );
-        Ok(index
-            .conn
+        let mut stmt = index.conn.prepare_cached(VICTIM_SQL)?;
+        Ok(stmt
             .query_row(
-                &sql,
                 params![tenant.as_str(), tier.as_str(), integer(max)?],
                 entry,
             )
@@ -305,9 +331,7 @@ impl Db {
 
     pub(crate) fn can_evict(&self, candidate: &IndexedEntry, max: u64) -> Result<bool, StoreError> {
         let EntryId { tenant, tier, hash } = &candidate.id;
-        Ok(self.lock()?.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM entries WHERE tenant=?1 AND tier=?2 AND key_hash=?3 AND version=?4
-             AND last_hit=?5 AND (SELECT size FROM tier_bytes WHERE tenant=?1 AND tier=?2) > ?6)",
+        Ok(self.lock()?.conn.prepare_cached(CAN_EVICT_SQL)?.query_row(
             params![
                 tenant,
                 tier,
@@ -324,11 +348,10 @@ impl Db {
         Ok(self
             .lock()?
             .conn
-            .query_row(
-                "SELECT size FROM tier_bytes WHERE tenant=?1 AND tier=?2",
-                params![tenant.as_str(), tier.as_str()],
-                |row| unsigned(row, 0),
-            )
+            .prepare_cached(TIER_BYTES_SQL)?
+            .query_row(params![tenant.as_str(), tier.as_str()], |row| {
+                unsigned(row, 0)
+            })
             .optional()?
             .unwrap_or_default())
     }

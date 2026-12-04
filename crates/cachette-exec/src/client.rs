@@ -21,8 +21,42 @@ use crate::job::disk_summary;
 use crate::layout::{JobPaths, StateLayout};
 use crate::{ENV_STATE_DIR, SPAWN_DAEMON_SUBCOMMAND};
 
-const POLL: Duration = Duration::from_millis(25);
+const POLL_STEPS: [Duration; 6] = [
+    Duration::from_micros(500),
+    Duration::from_millis(1),
+    Duration::from_millis(2),
+    Duration::from_millis(5),
+    Duration::from_millis(10),
+    Duration::from_millis(25),
+];
 const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(10);
+
+struct Backoff {
+    step: usize,
+}
+
+impl Backoff {
+    const fn new() -> Self {
+        Self { step: 0 }
+    }
+
+    const fn reset(&mut self) {
+        self.step = 0;
+    }
+
+    fn pause(&mut self, deadline: Option<Instant>) {
+        let mut delay = POLL_STEPS[self.step];
+        if self.step + 1 < POLL_STEPS.len() {
+            self.step += 1;
+        }
+        if let Some(limit) = deadline {
+            delay = delay.min(limit.saturating_duration_since(Instant::now()));
+        }
+        if !delay.is_zero() {
+            sleep(delay);
+        }
+    }
+}
 /// How long a daemon may stay silent on one request before the client gives up on it.
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// How often `attach_job` looks for a job nobody supervises any more.
@@ -144,6 +178,7 @@ impl Client {
             )));
         }
         let deadline = Instant::now() + DAEMON_START_TIMEOUT;
+        let mut backoff = Backoff::new();
         loop {
             if let Ok(stream) = self.try_connect() {
                 return Ok(stream);
@@ -154,7 +189,7 @@ impl Client {
                     self.layout.daemon_socket().display()
                 )));
             }
-            sleep(POLL);
+            backoff.pause(Some(deadline));
         }
     }
 
@@ -236,6 +271,7 @@ impl Client {
     /// Past that, the job is left running and [`WaitOutcome::StillRunning`] carries its summary.
     pub fn wait_job(&self, job_id: Uuid, wait_max: Duration) -> Result<WaitOutcome, ExecError> {
         let deadline = Instant::now() + wait_max;
+        let mut backoff = Backoff::new();
         loop {
             let summary = self.job_summary(job_id)?;
             if summary.state.is_terminal() {
@@ -244,7 +280,7 @@ impl Client {
             if Instant::now() >= deadline {
                 return Ok(WaitOutcome::StillRunning(summary));
             }
-            sleep(POLL);
+            backoff.pause(Some(deadline));
         }
     }
 
@@ -258,17 +294,49 @@ impl Client {
         stdout: &mut dyn Write,
         stderr: &mut dyn Write,
     ) -> Result<JobSummary, ExecError> {
+        match self.attach_job_until(job_id, None, stdout, stderr)? {
+            WaitOutcome::Finished(summary) | WaitOutcome::StillRunning(summary) => Ok(summary),
+        }
+    }
+
+    /// Streams both logs live until the job finishes or `wait_max` elapses.
+    ///
+    /// When `wait_max` expires first, the job keeps running and [`WaitOutcome::StillRunning`]
+    /// carries its current summary so the caller can exit `75` and re-attach later.
+    pub fn attach_job_until(
+        &self,
+        job_id: Uuid,
+        wait_max: Option<Duration>,
+        stdout: &mut dyn Write,
+        stderr: &mut dyn Write,
+    ) -> Result<WaitOutcome, ExecError> {
         let paths = self.layout.job(job_id);
+        let deadline = wait_max.map(|limit| Instant::now() + limit);
         let (mut out_offset, mut err_offset) = (0_u64, 0_u64);
         let mut last_probe: Option<Instant> = None;
         let mut abandoned_since: Option<Instant> = None;
+        let mut backoff = Backoff::new();
         loop {
             // `exit.json` is written after the last byte of both logs: look first, then read.
             let finished = paths.exit.exists();
-            copy_from(&paths.stdout, &mut out_offset, stdout)?;
-            copy_from(&paths.stderr, &mut err_offset, stderr)?;
+            let copied_out = copy_from(&paths.stdout, &mut out_offset, stdout)?;
+            let copied_err = copy_from(&paths.stderr, &mut err_offset, stderr)?;
             if finished {
-                return disk_summary(&self.layout, job_id)?.ok_or(ExecError::UnknownJob(job_id));
+                let summary =
+                    disk_summary(&self.layout, job_id)?.ok_or(ExecError::UnknownJob(job_id))?;
+                return Ok(WaitOutcome::Finished(summary));
+            }
+            if copied_out > 0 || copied_err > 0 {
+                backoff.reset();
+            }
+            if deadline.is_some_and(|limit| Instant::now() >= limit) {
+                let summary = self.job_summary(job_id)?;
+                if summary.state.is_terminal() {
+                    let _ = copy_from(&paths.stdout, &mut out_offset, stdout)?;
+                    let _ = copy_from(&paths.stderr, &mut err_offset, stderr)?;
+                    return Ok(WaitOutcome::Finished(summary));
+                }
+                return Ok(WaitOutcome::StillRunning(summary));
             }
             if last_probe.is_none_or(|at| at.elapsed() >= ORPHAN_PROBE) {
                 last_probe = Some(Instant::now());
@@ -285,11 +353,11 @@ impl Client {
                     // Still queued in the daemon, or lost with it.
                     let summary = self.job_summary(job_id)?;
                     if summary.state.is_terminal() {
-                        return Ok(summary);
+                        return Ok(WaitOutcome::Finished(summary));
                     }
                 }
             }
-            sleep(POLL);
+            backoff.pause(deadline);
         }
     }
 
@@ -358,22 +426,28 @@ impl Client {
     }
 }
 
-/// Copies what `path` gained since `offset` to `sink`. A file that does not exist yet is empty.
-fn copy_from(path: &Path, offset: &mut u64, sink: &mut dyn Write) -> Result<(), ExecError> {
+/// Copies what `path` gained since `offset` to `sink`, returning how many bytes were copied.
+/// A file that does not exist yet is empty.
+fn copy_from(path: &Path, offset: &mut u64, sink: &mut dyn Write) -> Result<u64, ExecError> {
     let Ok(mut file) = File::open(path) else {
-        return Ok(());
+        return Ok(0);
     };
     file.seek(SeekFrom::Start(*offset))
         .map_err(ExecError::io(path))?;
     let mut buffer = [0_u8; 16 * 1024];
+    let mut total = 0_u64;
     loop {
         let read = file.read(&mut buffer).map_err(ExecError::io(path))?;
         if read == 0 {
-            sink.flush().map_err(ExecError::io(path))?;
-            return Ok(());
+            if total > 0 {
+                sink.flush().map_err(ExecError::io(path))?;
+            }
+            return Ok(total);
         }
         sink.write_all(&buffer[..read])
             .map_err(ExecError::io(path))?;
-        *offset += u64::try_from(read).unwrap_or(0);
+        let chunk = u64::try_from(read).unwrap_or(0);
+        *offset += chunk;
+        total += chunk;
     }
 }

@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::Mutex;
+use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
 use axum::http::HeaderMap;
@@ -39,7 +39,7 @@ struct Issued {
 pub(crate) struct Auth {
     key: Key,
     tokens: Vec<StaticToken>,
-    ephemeral: Mutex<HashMap<Hash, Issued>>,
+    ephemeral: RwLock<HashMap<Hash, Issued>>,
 }
 
 impl fmt::Debug for Auth {
@@ -85,7 +85,7 @@ impl Auth {
         Ok(Self {
             key,
             tokens: credentials,
-            ephemeral: Mutex::new(HashMap::new()),
+            ephemeral: RwLock::new(HashMap::new()),
         })
     }
 
@@ -132,13 +132,25 @@ impl Auth {
             }
         }
         if identity.is_none() {
-            let mut issued = self.ephemeral.lock().map_err(|_| HttpError::Internal)?;
             let digest = hash(secret);
-            if let Some(token) = issued.get(&digest) {
-                if token.until > Instant::now() {
-                    return Ok(Some(token.identity.clone()));
+            let expired = {
+                let issued = self.ephemeral.read().map_err(|_| HttpError::Internal)?;
+                match issued.get(&digest) {
+                    Some(token) if token.until > Instant::now() => {
+                        return Ok(Some(token.identity.clone()));
+                    }
+                    Some(_) => true,
+                    None => false,
                 }
-                issued.remove(&digest);
+            };
+            if expired {
+                let mut issued = self.ephemeral.write().map_err(|_| HttpError::Internal)?;
+                if issued
+                    .get(&digest)
+                    .is_some_and(|token| token.until <= Instant::now())
+                {
+                    issued.remove(&digest);
+                }
             }
         }
         Ok(identity)
@@ -152,7 +164,7 @@ impl Auth {
             .fill(&mut random)
             .map_err(|_| HttpError::Internal)?;
         let token = URL_SAFE_NO_PAD.encode(random);
-        let mut issued = self.ephemeral.lock().map_err(|_| HttpError::Internal)?;
+        let mut issued = self.ephemeral.write().map_err(|_| HttpError::Internal)?;
         if issued.len() >= MAX_EPHEMERAL_TOKENS {
             issued.retain(|_, entry| entry.until > now);
             if issued.len() >= MAX_EPHEMERAL_TOKENS {

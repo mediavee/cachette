@@ -51,6 +51,12 @@ pub struct JobSpec {
     pub no_cache: bool,
     /// Drop the subscription when the worktree `HEAD` changes.
     pub watch_head: bool,
+    /// Per-job cache server URL override; falls back to the host configuration when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_url: Option<String>,
+    /// Per-job bearer token file override; falls back to the host configuration when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_file: Option<PathBuf>,
 }
 
 /// A request from the CLI to the daemon.
@@ -389,7 +395,7 @@ mod tests {
             stdout_tail: String::new(),
             stderr_tail: "boom".to_owned(),
             outputs_hash: None,
-            produced_by_host: "ci1".to_owned(),
+            produced_by_host: "runner-1".to_owned(),
             created_at_epoch_s: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs()),
@@ -417,6 +423,8 @@ mod tests {
             lineage: Some(lineage()),
             no_cache: false,
             watch_head: true,
+            server_url: Some("https://cache.example.com".to_owned()),
+            token_file: None,
         };
         let requests = [
             DaemonRequest::Submit {
@@ -490,7 +498,7 @@ mod tests {
         let key = ContentHash::of(b"action");
         let claim = ClaimRequest {
             action_key: key,
-            host_id: "ci1".to_owned(),
+            host_id: "runner-1".to_owned(),
             task_name: "test".to_owned(),
             lease_secs: 600,
         };
@@ -503,7 +511,7 @@ mod tests {
             },
             ClaimResponse::Cached { verdict: verdict() },
             ClaimResponse::Busy {
-                holder_host_id: "ci2".to_owned(),
+                holder_host_id: "runner-2".to_owned(),
                 retry_after_ms: 2_000,
             },
         ] {
@@ -550,7 +558,7 @@ mod tests {
         let flake = FlakeEvent {
             action_key: key,
             task_name: "test".to_owned(),
-            host_id: "ci1".to_owned(),
+            host_id: "runner-1".to_owned(),
             first_exit_code: 0,
             second_exit_code: 1,
             observed_at_epoch_s: 1_700_000_000,

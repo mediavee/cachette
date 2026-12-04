@@ -317,6 +317,7 @@ dependencies = [
  "blake3",
  "globset",
  "proptest",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

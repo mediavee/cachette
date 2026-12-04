@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use cachette_core::config::{HostConfig, RepoConfig};
+use cachette_core::key::ContentHash;
 use serde::Serialize;
 use ureq::Agent;
 
@@ -167,7 +168,13 @@ impl Host {
             self.config.server_url = repo_server.map(str::to_owned);
         }
         if let Some(token) = &args.token {
-            let path = self.state_dir().join("server.token");
+            // Key the file by a hash of the token so concurrent repos with different tokens
+            // sharing one host daemon never overwrite each other's credentials.
+            let digest = ContentHash::of(token.as_bytes()).to_hex();
+            let path = self
+                .state_dir()
+                .join("tokens")
+                .join(format!("{}.token", &digest[..16]));
             write_if_changed(&path, format!("{token}\n").as_bytes(), 0o600)?;
             self.config.token_file = Some(path);
         } else if let Some(path) = &args.token_file {

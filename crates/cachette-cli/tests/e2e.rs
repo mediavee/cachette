@@ -674,4 +674,84 @@ env = ["PATH"]
         );
         assert!(!repo.join("dist").exists());
     }
+
+    #[test]
+    fn per_job_server_override_and_passthrough_env_and_live_wait_max() {
+        let sandbox = Sandbox::new();
+        let server = Server::start(&sandbox);
+        let runlog = sandbox.path("runlog");
+        let config = format!(
+            r#"version = 1
+
+[tasks.check]
+mode = "check"
+cmd = ["/bin/sh", "-c", "echo home=$HOME_OVERRIDE && echo ran >> '{}'"]
+inputs = ["src/**"]
+passthrough_env = ["PATH", "HOME_OVERRIDE"]
+cross_host = true
+"#,
+            runlog.display()
+        );
+        let files = [
+            ("cachette.toml", config.as_str()),
+            ("src/main.txt", "source"),
+        ];
+        let (a, b) = (sandbox.worktree("a", &files), sandbox.worktree("b", &files));
+
+        // Start daemon "sa" with NO server configured at all.
+        let warmup = sandbox.run("sa", &a, &["exec", "--", "true"]);
+        assert_eq!(code(&warmup), 0, "{}", text(&warmup.stderr));
+
+        // Now pass --server / --token on the already-running daemon: it must publish remotely.
+        let first = sandbox
+            .command("sa", &a)
+            .args(["exec", "check", "--server", &server.url, "--token", TOKEN])
+            .env("HOME_OVERRIDE", "/Users/alice")
+            .output()
+            .unwrap();
+        assert_eq!(code(&first), 0, "{}", text(&first.stderr));
+        assert_eq!(text(&first.stdout), "home=/Users/alice\n");
+        assert_eq!(fs::read_to_string(&runlog).unwrap(), "ran\n");
+
+        // Second host with a different passthrough_env value must still hit the remote cache!
+        let second = sandbox
+            .command("sb", &b)
+            .args(["exec", "check", "--server", &server.url, "--token", TOKEN])
+            .env("HOME_OVERRIDE", "/home/runner")
+            .output()
+            .unwrap();
+        assert_eq!(code(&second), 0, "{}", text(&second.stderr));
+        assert!(
+            text(&second.stderr).contains("cache hit"),
+            "{}",
+            text(&second.stderr)
+        );
+        assert_eq!(fs::read_to_string(&runlog).unwrap(), "ran\n");
+
+        // Text-mode --wait-max streams live stdout before exiting 75.
+        let streaming = sandbox.run(
+            "sa",
+            &a,
+            &[
+                "exec",
+                "--wait-max",
+                "400ms",
+                "--",
+                "/bin/sh",
+                "-c",
+                "echo streamed-live; sleep 1.5; echo late",
+            ],
+        );
+        assert_eq!(code(&streaming), 75, "{}", text(&streaming.stderr));
+        assert!(
+            text(&streaming.stdout).contains("streamed-live"),
+            "expected live output before timeout, got: {:?}",
+            text(&streaming.stdout)
+        );
+        assert!(
+            text(&streaming.stderr).contains("cachette attach "),
+            "{}",
+            text(&streaming.stderr)
+        );
+    }
 }

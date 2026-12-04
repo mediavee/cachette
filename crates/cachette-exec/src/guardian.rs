@@ -36,13 +36,22 @@ use crate::job::{
 use crate::layout::{JobPaths, StateLayout};
 use crate::local_cache::{LocalCache, NewEntry};
 use crate::outputs::{
-    WorktreeLock, archive_outputs, ensure_outputs_disjoint_from_inputs, restore_outputs,
+    RestoreLimits, WorktreeLock, archive_outputs, ensure_outputs_disjoint_from_inputs,
+    restore_outputs_with,
 };
 use crate::process::{group_exists, signal_group, start_token};
 use crate::remote::{Lease, RemoteClient};
 use crate::snapshot::{PreparedAction, join_rel, live_inputs, normalize_rel, prepare_snapshot};
 
 const POLL: Duration = Duration::from_millis(10);
+const FAST_POLL_STEPS: [Duration; 6] = [
+    Duration::from_micros(250),
+    Duration::from_micros(500),
+    Duration::from_millis(1),
+    Duration::from_millis(2),
+    Duration::from_millis(5),
+    POLL,
+];
 const LOCK_WAIT: Duration = Duration::from_secs(2);
 const CLAIM_WAIT_MAX: Duration = Duration::from_secs(120);
 
@@ -176,7 +185,7 @@ impl<'a> Guardian<'a> {
         let env = if spec.task.mode == TaskMode::Run {
             spec.env.clone()
         } else {
-            crate::snapshot::strict_env(&spec.task, &spec.env)
+            crate::snapshot::execution_env(&spec.task, &spec.env)
         };
         let cwd = join_rel(&spec.repo_root, &normalize_rel(&spec.task.cwd));
         let run = self.run_command(&cwd, &env)?;
@@ -269,12 +278,14 @@ impl<'a> Guardian<'a> {
         let grace = Duration::from_secs(self.host().grace_period_secs);
         let mut term_sent: Option<Instant> = None;
         let mut status: Option<ExitStatus> = None;
+        let mut step = 0_usize;
         loop {
             if self.cancelled() {
                 match term_sent {
                     None => {
                         signal_group(pgid, Signal::TERM);
                         term_sent = Some(Instant::now());
+                        step = 0;
                     }
                     Some(at) if at.elapsed() >= grace => signal_group(pgid, Signal::KILL),
                     Some(_) => {}
@@ -296,7 +307,10 @@ impl<'a> Guardian<'a> {
                     return Ok((status, term_sent.is_some()));
                 }
             }
-            sleep(POLL);
+            sleep(FAST_POLL_STEPS[step]);
+            if step + 1 < FAST_POLL_STEPS.len() {
+                step += 1;
+            }
         }
     }
 
@@ -561,7 +575,10 @@ impl<'a> Guardian<'a> {
             }
             let outputs: Vec<String> = spec.task.outputs.iter().map(|o| normalize_rel(o)).collect();
             ensure_outputs_disjoint_from_inputs(&lock, &spec.repo_root, &outputs, &live.files)?;
-            restore_outputs(&lock, archive, &spec.repo_root, &outputs)?;
+            let limits = RestoreLimits {
+                max_extracted_bytes: self.host().max_extract_bytes,
+            };
+            restore_outputs_with(&lock, archive, &spec.repo_root, &outputs, limits)?;
             Ok((OutputsDisposition::Restored, None))
         };
         attempt().unwrap_or_else(|e| {

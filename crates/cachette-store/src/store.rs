@@ -1,7 +1,7 @@
 use std::array;
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
@@ -224,8 +224,13 @@ impl CacheStore {
         let tenant = tenant.clone();
         task::spawn_blocking(move || {
             for &tier in role.read_tiers() {
-                let id = EntryId::new(&tenant, tier, hash.clone());
-                let file = match File::open(entry_path(&store.0.config.data_dir, &id)) {
+                let path = entry_path_parts(
+                    &store.0.config.data_dir,
+                    tenant.as_str(),
+                    tier.as_str(),
+                    &hash,
+                );
+                let file = match File::open(&path) {
                     Ok(file) => file,
                     Err(error) if error.kind() == ErrorKind::NotFound => continue,
                     Err(error) => return Err(error.into()),
@@ -234,6 +239,7 @@ impl CacheStore {
                 if expired(footer.meta.expires_at) {
                     continue;
                 }
+                let id = EntryId::new(&tenant, tier, hash);
                 let _ = store
                     .0
                     .hits
@@ -275,9 +281,80 @@ impl CacheStore {
                 object,
             },
         };
+        let expected = if req.protocol == CacheProtocol::BazelCas {
+            Some(
+                ContentHash::from_hex(req.key.as_str())
+                    .map_err(|_| StoreError::InvalidInput("invalid SHA-256 digest"))?,
+            )
+        } else {
+            None
+        };
         let overhead = u64::from(footer_json(&footer)?.1) + TRAILER_LEN;
         let size = req.content_length.saturating_add(overhead);
         let reservation = Reservation::new(&self.0, size)?;
+        let tenant = req.tenant.clone();
+        let author = req.author.clone();
+        let key = req.key.clone();
+        let protocol = req.protocol;
+        let role = req.role;
+        let hash = key.storage_hash(protocol);
+        let store = self.clone();
+
+        if req.content_length <= SMALL_OBJECT {
+            let payload = collect_small_body(body, &mut footer, expected).await?;
+            let (encoded_footer, footer_len) = footer_json(&footer)?;
+            // Once publication starts, it must finish even if the request times out.
+            return task::spawn(async move {
+                let lock = store.0.stripes[usize::from(hash.as_bytes()[0])]
+                    .lock()
+                    .await;
+                let writer = store.clone();
+                let id = EntryId::new(&tenant, tier, hash.to_hex());
+                let owner = tenant.clone();
+                let publish = task::spawn_blocking(move || {
+                    let dir = &writer.0.config.data_dir;
+                    let total_inflight = writer.0.inflight_bytes.load(Ordering::Acquire);
+                    let stats = statvfs(dir)?;
+                    if stats.f_bavail.saturating_mul(stats.f_frsize)
+                        < writer.0.config.min_free_disk.saturating_add(total_inflight)
+                    {
+                        return Err(StoreError::DiskFull);
+                    }
+                    let (mut file, tmp) = Builder::new()
+                        .prefix(&version.to_string())
+                        .rand_bytes(0)
+                        .tempfile_in(dir.join("tmp"))?
+                        .into_parts();
+                    file.write_all(&payload)?;
+                    file.write_all(&encoded_footer)?;
+                    file.write_all(&footer_len.to_le_bytes())?;
+                    if writer.0.config.durability == Durability::Durable {
+                        file.sync_all()?;
+                    }
+                    drop(file);
+                    let req = PutRequest {
+                        tenant: &tenant,
+                        role,
+                        author: &author,
+                        protocol,
+                        key: &key,
+                        content_length: footer.meta.size,
+                    };
+                    writer.publish(req, &id, tier, &tmp, footer, limit)
+                })
+                .await;
+                drop(lock);
+                drop(reservation);
+                let (meta, over_limit) = publish??;
+                if over_limit {
+                    store.evict_over_limit(&owner, tier, limit).await?;
+                }
+                drop(permit);
+                Ok(PutResult { meta, tier })
+            })
+            .await?;
+        }
+
         let dir = self.0.config.data_dir.clone();
         let total_inflight = self.0.inflight_bytes.load(Ordering::Acquire);
         let min_free = self.0.config.min_free_disk;
@@ -295,23 +372,8 @@ impl CacheStore {
                 .into_parts())
         })
         .await??;
-        let expected = if req.protocol == CacheProtocol::BazelCas {
-            Some(
-                ContentHash::from_hex(req.key.as_str())
-                    .map_err(|_| StoreError::InvalidInput("invalid SHA-256 digest"))?,
-            )
-        } else {
-            None
-        };
         self.write_body(AsyncFile::from_std(file), &mut footer, expected, body)
             .await?;
-        let tenant = req.tenant.clone();
-        let author = req.author.clone();
-        let key = req.key.clone();
-        let protocol = req.protocol;
-        let role = req.role;
-        let hash = key.storage_hash(protocol);
-        let store = self.clone();
 
         // Once publication starts, it must finish even if the request times out.
         task::spawn(async move {
@@ -330,13 +392,15 @@ impl CacheStore {
                     key: &key,
                     content_length: footer.meta.size,
                 };
-                writer.publish(req, &id, tier, &tmp, footer)
+                writer.publish(req, &id, tier, &tmp, footer, limit)
             })
             .await;
             drop(lock);
             drop(reservation);
-            let meta = publish??;
-            store.evict_over_limit(&owner, tier, limit).await?;
+            let (meta, over_limit) = publish??;
+            if over_limit {
+                store.evict_over_limit(&owner, tier, limit).await?;
+            }
             drop(permit);
             Ok(PutResult { meta, tier })
         })
@@ -400,7 +464,8 @@ impl CacheStore {
         tier: TrustTier,
         tmp: &TempPath,
         footer: Footer,
-    ) -> Result<EntryMeta, StoreError> {
+        tier_limit: u64,
+    ) -> Result<(EntryMeta, bool), StoreError> {
         let dir = &self.0.config.data_dir;
         let path = entry_path(dir, id);
         let previous = self.0.db.find(id)?;
@@ -455,20 +520,24 @@ impl CacheStore {
                 &footer.meta,
                 &footer.version.to_string(),
                 quota.as_mut(),
+                tier_limit,
             )
         };
-        if let Err(error) = finish() {
-            if let Err(cleanup) = unlink(&path) {
-                warn!(%cleanup, "failed to roll back object publication");
+        let over_limit = match finish() {
+            Ok(over_limit) => over_limit,
+            Err(error) => {
+                if let Err(cleanup) = unlink(&path) {
+                    warn!(%cleanup, "failed to roll back object publication");
+                }
+                if let Some(previous) = &previous
+                    && let Err(cleanup) = self.0.db.delete(previous)
+                {
+                    warn!(%cleanup, "failed to remove stale index entry");
+                }
+                return Err(error);
             }
-            if let Some(previous) = &previous
-                && let Err(cleanup) = self.0.db.delete(previous)
-            {
-                warn!(%cleanup, "failed to remove stale index entry");
-            }
-            return Err(error);
-        }
-        Ok(footer.meta)
+        };
+        Ok((footer.meta, over_limit))
     }
 
     async fn evict_over_limit(
@@ -812,12 +881,55 @@ fn expired(expires_at: Option<u64>) -> bool {
     expires_at.is_some_and(|until| until <= epoch_secs())
 }
 
+async fn collect_small_body<S, E>(
+    body: S,
+    footer: &mut Footer,
+    expected_sha256: Option<ContentHash>,
+) -> Result<Vec<u8>, StoreError>
+where
+    S: Stream<Item = Result<Bytes, E>>,
+    E: Into<StoreError>,
+{
+    let capacity = usize::try_from(footer.meta.size).map_err(|_| StoreError::TooLarge)?;
+    let mut payload = Vec::with_capacity(capacity);
+    let mut hasher = Hasher::new();
+    let mut sha256 = expected_sha256.map(|_| Context::new(&SHA256));
+    let mut remaining = footer.meta.size;
+    let mut body = pin!(body);
+    while let Some(chunk) = body.next().await {
+        let chunk = chunk.map_err(Into::into)?;
+        let size = u64::try_from(chunk.len()).map_err(|_| StoreError::TooLarge)?;
+        remaining = remaining.checked_sub(size).ok_or(StoreError::TooLarge)?;
+        hasher.update(&chunk);
+        if let Some(sha256) = &mut sha256 {
+            sha256.update(&chunk);
+        }
+        payload.extend_from_slice(&chunk);
+    }
+    if remaining != 0 {
+        return Err(StoreError::InvalidInput("body shorter than Content-Length"));
+    }
+    if let Some((context, expected)) = sha256.zip(expected_sha256)
+        && context.finish().as_ref() != expected.as_bytes()
+    {
+        return Err(StoreError::InvalidInput(
+            "Bazel CAS body does not match its SHA-256 digest",
+        ));
+    }
+    footer.meta.content_blake3 = ContentHash::from_bytes(*hasher.finalize().as_bytes());
+    Ok(payload)
+}
+
 fn entry_path(dir: &Path, id: &EntryId) -> PathBuf {
+    entry_path_parts(dir, &id.tenant, &id.tier, &id.hash)
+}
+
+fn entry_path_parts(dir: &Path, tenant: &str, tier: &str, hash: &str) -> PathBuf {
     dir.join("tenants")
-        .join(&id.tenant)
-        .join(&id.tier)
-        .join(id.hash.get(..2).unwrap_or_default())
-        .join(&id.hash)
+        .join(tenant)
+        .join(tier)
+        .join(hash.get(..2).unwrap_or_default())
+        .join(hash)
 }
 
 fn stripe(id: &EntryId) -> Result<usize, StoreError> {

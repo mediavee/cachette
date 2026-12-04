@@ -179,16 +179,22 @@ pub(super) fn respond_download(
     tier: TrustTier,
     protocol: CacheProtocol,
 ) -> Result<Response, HttpError> {
-    let body = match stream {
-        GetStream::Bytes(bytes) => Body::from(bytes),
-        GetStream::Stream(stream, permit) => Body::from_stream(stream.map(move |chunk| {
-            let _permit = &permit;
-            chunk
-        })),
+    let (body, download) = match stream {
+        GetStream::Bytes(bytes) => {
+            let len = bytes.len();
+            (Body::from(bytes), BlobDownload::InMemory(len))
+        }
+        GetStream::Stream(stream, permit) => (
+            Body::from_stream(stream.map(move |chunk| {
+                let _permit = &permit;
+                chunk
+            })),
+            BlobDownload::Streamed,
+        ),
         _ => return Err(HttpError::Internal),
     };
     let mut response = object_response(body, meta, tier, protocol)?;
-    response.extensions_mut().insert(BlobDownload);
+    response.extensions_mut().insert(download);
     Ok(response)
 }
 

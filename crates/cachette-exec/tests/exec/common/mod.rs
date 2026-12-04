@@ -45,6 +45,7 @@ impl Env {
             grace_period_secs: 1,
             server_url: None,
             token_file: None,
+            ..HostConfig::default_detected()
         };
         let host_toml = dir.path().join("host.toml");
         fs::write(&host_toml, toml::to_string(&host).unwrap()).unwrap();
@@ -203,6 +204,8 @@ pub(crate) fn job(repo_root: &Path, name: &str, task: TaskConfig) -> JobSpec {
         lineage: None,
         no_cache: false,
         watch_head: false,
+        server_url: None,
+        token_file: None,
     }
 }
 

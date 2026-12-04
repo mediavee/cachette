@@ -11,8 +11,8 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::thread::{self, sleep};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use cachette_core::config::{HostConfig, InterruptPolicy, TaskMode};
@@ -26,7 +26,7 @@ use uuid::Uuid;
 
 use crate::error::ExecError;
 use crate::fsutil::{
-    FileLock, LockAttempt, now_epoch_ms, read_json, read_json_opt, write_bytes_atomic,
+    FileLock, LockAttempt, now_epoch_ms, read_json, read_json_opt, remove_any, write_bytes_atomic,
     write_json_atomic, write_json_private,
 };
 use crate::guardian::reap_orphaned_job;
@@ -38,8 +38,9 @@ use crate::snapshot::live_fingerprint;
 use crate::subscriptions::{Generations, Order, Subscription};
 use crate::{DAEMON_SUBCOMMAND, ENV_STATE_DIR, GUARDIAN_SUBCOMMAND};
 
-const TICK: Duration = Duration::from_millis(20);
+const TICK: Duration = Duration::from_millis(50);
 const HEAD_POLL: Duration = Duration::from_millis(250);
+const PRUNE_INTERVAL: Duration = Duration::from_secs(60);
 /// A guardian that holds no lock and wrote no `meta.json` after this long never started.
 const START_GRACE: Duration = Duration::from_secs(3);
 const DEFAULT_ESTIMATE_MS: u64 = 30_000;
@@ -85,12 +86,52 @@ struct Inner {
     generations: Generations,
 }
 
+struct Wake {
+    pending: Mutex<bool>,
+    signal: Condvar,
+}
+
+impl Wake {
+    fn new() -> Self {
+        Self {
+            pending: Mutex::new(false),
+            signal: Condvar::new(),
+        }
+    }
+
+    fn notify(&self) {
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *pending = true;
+        self.signal.notify_all();
+    }
+
+    fn wait_timeout(&self, timeout: Duration) {
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !*pending {
+            let (guard, _) = self
+                .signal
+                .wait_timeout(pending, timeout)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pending = guard;
+        }
+        *pending = false;
+    }
+}
+
 struct Daemon {
     layout: StateLayout,
     opts: DaemonOptions,
     capacity: Capacity,
     cache: LocalCache,
     inner: Mutex<Inner>,
+    scheduler_wake: Arc<Wake>,
+    watcher_wake: Wake,
     shutdown: AtomicBool,
 }
 
@@ -146,9 +187,6 @@ pub fn run_daemon(opts: DaemonOptions) -> Result<(), ExecError> {
     // The lock proves no live daemon owns the old socket file.
     let _ = fs::remove_file(&socket);
     let listener = UnixListener::bind(&socket).map_err(ExecError::io(&socket))?;
-    listener
-        .set_nonblocking(true)
-        .map_err(ExecError::io(&socket))?;
 
     let cache = LocalCache::open(&layout, opts.host.local_cache_max_bytes)?;
     let daemon = Arc::new(Daemon {
@@ -157,32 +195,43 @@ pub fn run_daemon(opts: DaemonOptions) -> Result<(), ExecError> {
         opts,
         cache,
         inner: Mutex::new(Inner::default()),
+        scheduler_wake: Arc::new(Wake::new()),
+        watcher_wake: Wake::new(),
         shutdown: AtomicBool::new(false),
     });
     daemon.recover()?;
+    daemon.prune_old_jobs();
 
     let scheduler = Arc::clone(&daemon);
     thread::spawn(move || {
-        while !scheduler.shutdown.load(Ordering::Relaxed) {
+        let mut last_prune = Instant::now();
+        while !scheduler.shutdown.load(Ordering::Acquire) {
             scheduler.tick();
-            sleep(TICK);
+            if last_prune.elapsed() >= PRUNE_INTERVAL {
+                scheduler.prune_old_jobs();
+                last_prune = Instant::now();
+            }
+            scheduler.scheduler_wake.wait_timeout(TICK);
         }
     });
     let watcher = Arc::clone(&daemon);
     thread::spawn(move || {
-        while !watcher.shutdown.load(Ordering::Relaxed) {
+        while !watcher.shutdown.load(Ordering::Acquire) {
             watcher.watch_heads();
-            sleep(HEAD_POLL);
+            watcher.watcher_wake.wait_timeout(HEAD_POLL);
         }
     });
 
-    while !daemon.shutdown.load(Ordering::Relaxed) {
+    while !daemon.shutdown.load(Ordering::Acquire) {
         match listener.accept() {
             Ok((stream, _)) => {
+                if daemon.shutdown.load(Ordering::Acquire) {
+                    break;
+                }
                 let daemon = Arc::clone(&daemon);
                 thread::spawn(move || daemon.serve(&stream));
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => sleep(Duration::from_millis(5)),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(e) => return Err(ExecError::io(&socket)(e)),
         }
     }
@@ -289,7 +338,11 @@ impl Daemon {
                 protocol_version: PROTOCOL_VERSION,
             },
             DaemonRequest::Shutdown => {
-                self.shutdown.store(true, Ordering::Relaxed);
+                self.shutdown.store(true, Ordering::Release);
+                self.scheduler_wake.notify();
+                self.watcher_wake.notify();
+                // Unblock the listener's blocking `accept()` immediately.
+                let _ = UnixStream::connect(self.layout.daemon_socket());
                 DaemonResponse::ShuttingDown
             }
             // `DaemonRequest` is non-exhaustive: a newer client may know more.
@@ -340,9 +393,16 @@ impl Daemon {
         let joined = fingerprint.and_then(|fp| self.try_join(&mut inner, fp, &subscription));
         let job_id = joined.unwrap_or_else(|| {
             let job_id = Uuid::now_v7();
+            let mut host = self.opts.host.clone();
+            if let Some(url) = &spec.server_url {
+                host.server_url = Some(url.clone());
+            }
+            if let Some(path) = &spec.token_file {
+                host.token_file = Some(path.clone());
+            }
             let record = JobRecord {
                 job_id,
-                host: self.opts.host.clone(),
+                host,
                 submitted_epoch_ms: now_epoch_ms(),
                 expected_fingerprint: fingerprint,
                 spec: spec.clone(),
@@ -443,6 +503,8 @@ impl Daemon {
             };
         }
         let (cancelled_jobs, removed_subscriptions) = self.retire_matching(&mut inner, target);
+        drop(inner);
+        self.scheduler_wake.notify();
         DaemonResponse::Superseded {
             cancelled_jobs,
             removed_subscriptions,
@@ -565,6 +627,51 @@ impl Daemon {
         trim_finished(&mut inner);
     }
 
+    /// Removes old finished `jobs/<id>/` directories beyond the configured TTL or count cap.
+    ///
+    /// Never removes a directory without `exit.json` or whose kernel lock is still held.
+    fn prune_old_jobs(&self) {
+        let jobs_dir = self.layout.jobs_dir();
+        let Ok(entries) = fs::read_dir(&jobs_dir) else {
+            return;
+        };
+        let now_ms = now_epoch_ms();
+        let retention_ms = self.opts.host.job_retention_secs.saturating_mul(1_000);
+        let mut finished: Vec<(u64, Uuid, PathBuf)> = Vec::new();
+        for entry in entries.flatten() {
+            let Some(job_id) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| Uuid::parse_str(name).ok())
+            else {
+                continue;
+            };
+            let paths = self.layout.job(job_id);
+            let Ok(Some(exit)) = read_json_opt::<JobExit>(&paths.exit) else {
+                continue;
+            };
+            if FileLock::is_held(&paths.lock).unwrap_or(true) {
+                continue;
+            }
+            finished.push((exit.finished_epoch_ms, job_id, paths.dir));
+        }
+        if finished.is_empty() {
+            return;
+        }
+        // Oldest first so excess entries beyond `max_retained_jobs` are dropped in FIFO order.
+        finished.sort_by_key(|(finished_ms, job_id, _)| (*finished_ms, *job_id));
+        let keep_after = finished
+            .len()
+            .saturating_sub(self.opts.host.max_retained_jobs);
+        for (index, (finished_ms, job_id, dir)) in finished.into_iter().enumerate() {
+            let expired = retention_ms > 0 && now_ms.saturating_sub(finished_ms) >= retention_ms;
+            if index < keep_after || expired {
+                let _ = remove_any(&dir);
+                self.lock().jobs.remove(&job_id);
+            }
+        }
+    }
+
     /// Moves jobs to `Done` when their guardian reports, and deals with guardians that died.
     fn reap(&self, inner: &mut Inner) {
         let grace = Duration::from_secs(self.opts.host.grace_period_secs);
@@ -672,9 +779,12 @@ impl Daemon {
             .stderr(Stdio::null())
             .spawn()
             .map_err(ExecError::io(&self.opts.cachette_bin))?;
-        // The guardian detaches itself with `setsid`; this thread only avoids a zombie while we live.
+        // The guardian detaches itself with `setsid`; this thread avoids a zombie while we live
+        // and wakes the scheduler as soon as the guardian exits so the slot is reclaimed at once.
+        let wake = Arc::clone(&self.scheduler_wake);
         thread::spawn(move || {
             let _ = child.wait();
+            wake.notify();
         });
         job.phase = Phase::Active {
             since: Instant::now(),

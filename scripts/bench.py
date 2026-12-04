@@ -238,6 +238,51 @@ def main():
             print(f"| GET | {label} | {g_c} | {g['reqs']} | {g['rps']:.0f} | {g['mib_s']:.0f} | {g['p50_ms']:.2f} | {g['p95_ms']:.2f} | {g['peak_rss_mib']:.1f} | {g['errors']} |")
             p = http_bench(host, port, f"/gradle/put-{sz}", "PUT", payload, "bench-secret", p_c, p_n, server.pid)
             print(f"| PUT (fast) | {label} | {p_c} | {p['reqs']} | {p['rps']:.0f} | {p['mib_s']:.0f} | {p['p50_ms']:.2f} | {p['p95_ms']:.2f} | {p['peak_rss_mib']:.1f} | {p['errors']} |")
+        # Also measure PUT with --durability durable (fsync + SQLite synchronous=FULL) honestly.
+        server.terminate()
+        server.wait(timeout=10)
+        server = None
+        durable_dir = os.path.join(work, "data-durable")
+        os.makedirs(durable_dir, exist_ok=True)
+        out_path2 = os.path.join(work, "srv-durable.out")
+        err_path2 = os.path.join(work, "srv-durable.err")
+        out_f2 = open(out_path2, "w")
+        err_f2 = open(err_path2, "w")
+        server = subprocess.Popen(
+            [
+                bin_path, "serve",
+                "--listen", "127.0.0.1:0",
+                "--data-dir", durable_dir,
+                "--tokens", tokens,
+                "--blessed-max-size", "2GiB",
+                "--swarm-max-size", "1GiB",
+                "--min-free-disk", "1MiB",
+                "--durability", "durable",
+            ],
+            stdout=out_f2,
+            stderr=err_f2,
+        )
+        addr2 = ""
+        for _ in range(100):
+            with open(out_path2) as rf:
+                for line in rf:
+                    if line.startswith("listening "):
+                        addr2 = line.strip().split(" ", 1)[1]
+                        break
+            if addr2:
+                break
+            time.sleep(0.05)
+        if not addr2:
+            raise RuntimeError("durable server failed to start")
+        host2, port_s2 = addr2.split("://", 1)[1].rsplit(":", 1)
+        port2 = int(port_s2)
+        for label, sz, p_c, p_n in [
+            ("4 KiB", 4 * 1024, 16, 160),
+            ("1 MiB", 1024 * 1024, 16, 64),
+        ]:
+            payload = os.urandom(min(sz, 1024 * 1024))
+            d = http_bench(host2, port2, f"/gradle/dur-{sz}", "PUT", payload, "bench-secret", p_c, p_n, server.pid)
+            print(f"| PUT (durable) | {label} | {p_c} | {d['reqs']} | {d['rps']:.0f} | {d['mib_s']:.0f} | {d['p50_ms']:.2f} | {d['p95_ms']:.2f} | {d['peak_rss_mib']:.1f} | {d['errors']} |")
     finally:
         stop_daemon(state_dir)
         if server is not None:

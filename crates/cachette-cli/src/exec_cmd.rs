@@ -19,7 +19,7 @@ use uuid::Uuid;
 
 use crate::cli::{AttachArgs, ExecArgs, StateArgs};
 use crate::common::{
-    EXIT_STILL_RUNNING, Host, find_repo_config, load_host, note, out, out_json, working_dir,
+    EXIT_STILL_RUNNING, Host, find_repo_config, load_host, note, out_json, working_dir,
 };
 
 /// How `exec` reports the end of a job.
@@ -62,6 +62,8 @@ pub(crate) fn run(args: &ExecArgs) -> Result<ExitCode> {
         lineage,
         no_cache: args.no_cache,
         watch_head: args.watch_head,
+        server_url: host.config.server_url.clone(),
+        token_file: host.config.token_file.clone(),
     };
     let format = if args.json {
         Format::Json
@@ -70,34 +72,32 @@ pub(crate) fn run(args: &ExecArgs) -> Result<ExitCode> {
     };
     let submitted = client.submit_job(spec)?;
     let job_id = submitted.job_id;
-
-    if let Some(wait_max) = args.wait_max {
-        return match client.wait_job(job_id, wait_max)? {
-            WaitOutcome::StillRunning(summary) => {
-                report_still_running(&summary, wait_max, format)?;
-                Ok(ExitCode::from(EXIT_STILL_RUNNING))
-            }
-            // `WaitOutcome::Finished`, and whatever a newer daemon adds that ends the job.
-            _ => finish(&client, job_id, format),
-        };
-    }
-    finish(&client, job_id, format)
-}
-
-/// Replays the logs of a finished or running job, then reports how it ended.
-fn finish(client: &Client, job_id: Uuid, format: Format) -> Result<ExitCode> {
-    let json = format == Format::Json;
-    let summary = if json {
-        client.attach_job(job_id, &mut io::sink(), &mut io::sink())?
+    let outcome = if format == Format::Json {
+        client.attach_job_until(job_id, args.wait_max, &mut io::sink(), &mut io::sink())?
     } else {
-        client.attach_job(job_id, &mut io::stdout().lock(), &mut io::stderr().lock())?
+        client.attach_job_until(
+            job_id,
+            args.wait_max,
+            &mut io::stdout().lock(),
+            &mut io::stderr().lock(),
+        )?
     };
-    if json {
-        out_json(&summary)?;
-    } else {
-        note(&footer(&summary));
+    match outcome {
+        WaitOutcome::StillRunning(summary) => {
+            report_still_running(&summary, args.wait_max.unwrap_or_default(), format)?;
+            Ok(ExitCode::from(EXIT_STILL_RUNNING))
+        }
+        WaitOutcome::Finished(summary) => {
+            if format == Format::Json {
+                out_json(&summary)?;
+            } else {
+                note(&footer(&summary));
+            }
+            Ok(exit_code(&summary))
+        }
+        // Exhaustive guard for future variants of `#[non_exhaustive] WaitOutcome`.
+        _ => bail!("unexpected wait outcome for job {job_id}"),
     }
-    Ok(exit_code(&summary))
 }
 
 fn footer(summary: &JobSummary) -> String {
@@ -127,20 +127,16 @@ fn report_still_running(summary: &JobSummary, waited: Duration, format: Format) 
             format_duration(Duration::from_millis(ms.max(1)))
         )
     });
-    out(&format!(
-        "job {} is still {:?} after {}{position}{eta}",
+    note(&format!(
+        "cachette: job {} is still {:?} after {}{position}{eta}",
         summary.job_id,
         summary.state,
         format_duration(waited)
-    ))?;
-    out(&format!(
-        "follow it with: cachette attach {}",
+    ));
+    note(&format!(
+        "cachette: follow it with: cachette attach {}",
         summary.job_id
-    ))?;
-    if !summary.tail.is_empty() {
-        out("--- tail ---")?;
-        out(summary.tail.trim_end())?;
-    }
+    ));
     Ok(())
 }
 
@@ -219,6 +215,7 @@ fn task_env(task: &TaskConfig) -> BTreeMap<String, String> {
     task.env
         .iter()
         .chain(&task.sensitive_env)
+        .chain(&task.passthrough_env)
         .filter_map(|name| std::env::var(name).ok().map(|value| (name.clone(), value)))
         .collect()
 }

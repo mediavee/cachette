@@ -20,8 +20,17 @@ local_cache_max_bytes = 10737418240
 # Seconds between SIGTERM and SIGKILL of a cancelled job.
 grace_period_secs = 10
 
-# Shared cache server and the file holding its token. The daemon reads them at start: without a
-# server, or when it is unreachable, everything still works from the local cache.
+# Automatic retention for finished job directories (`jobs/<id>`): pruned after 7 days or
+# once more than 512 finished jobs exist (active jobs are never pruned).
+job_retention_secs = 604800
+max_retained_jobs = 512
+
+# Maximum uncompressed size accepted when restoring a `build` outputs archive (512 MiB).
+max_extract_bytes = 536870912
+
+# Default cache server and token file. Per-repo `cachette.toml` `server_url` and CLI flags
+# (`--server`, `--token`, `--token-file`) override these per job even while the daemon runs.
+# Without a server, or when it is unreachable, everything still works from the local cache.
 server_url = "https://cache.example.com"
 token_file = "/home/ci/.config/cachette/token"
 

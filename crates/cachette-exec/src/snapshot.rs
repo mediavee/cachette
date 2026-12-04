@@ -293,7 +293,7 @@ fn libc_flavour() -> &'static str {
     }
 }
 
-/// The environment a cacheable task sees: exactly the declared variables the CLI resolved.
+/// The environment hashed into the action key: declared `env` and `sensitive_env`.
 pub fn strict_env(
     task: &TaskConfig,
     resolved: &BTreeMap<String, String>,
@@ -301,6 +301,23 @@ pub fn strict_env(
     task.env
         .iter()
         .chain(&task.sensitive_env)
+        .filter_map(|name| {
+            resolved
+                .get(name)
+                .map(|value| (name.clone(), value.clone()))
+        })
+        .collect()
+}
+
+/// The environment a cacheable task executes with: hashed variables plus `passthrough_env`.
+pub fn execution_env(
+    task: &TaskConfig,
+    resolved: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    task.env
+        .iter()
+        .chain(&task.sensitive_env)
+        .chain(&task.passthrough_env)
         .filter_map(|name| {
             resolved
                 .get(name)
@@ -393,7 +410,15 @@ fn run_probes(
             .stdin(std::process::Stdio::null())
             .output()
             .map_err(|e| probe_err(e.to_string()))?;
-        let mut text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        // Tools like `java -version` print their version banner to stderr instead of stdout.
+        let mut text = match (stdout.is_empty(), stderr.is_empty()) {
+            (false, true) => stdout,
+            (true, false) => stderr,
+            (true, true) => String::new(),
+            (false, false) => format!("{stdout}\n{stderr}"),
+        };
         if !out.status.success() {
             text = format!("exit={}\n{text}", out.status.code().unwrap_or(-1));
         }
@@ -428,7 +453,7 @@ pub fn prepare_snapshot(
     let inputs = digest_inputs(snap_dir, &placed)?;
     let cwd = join_rel(snap_dir, &normalize_rel(&spec.task.cwd));
     fs::create_dir_all(&cwd).map_err(ExecError::io(&cwd))?;
-    let env = strict_env(&spec.task, &spec.env);
+    let env = execution_env(&spec.task, &spec.env);
     let probes = run_probes(&spec.task, &cwd, &env)?;
     let manifest = build_manifest(host, spec, inputs, probes);
     Ok(PreparedAction {
@@ -468,6 +493,8 @@ mod tests {
             lineage: None,
             no_cache: false,
             watch_head: false,
+            server_url: None,
+            token_file: None,
         }
     }
 
@@ -565,5 +592,36 @@ mod tests {
             first.manifest.platform.host_id.as_deref(),
             Some(host.host_id.as_str())
         );
+    }
+
+    #[test]
+    fn passthrough_env_reaches_command_without_changing_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("wt");
+        write(&root, "src/a.txt", "A");
+        let host = HostConfig::default_detected();
+        let mut job = spec(&root, &["src"]);
+        job.task.env = vec!["RUSTFLAGS".to_owned()];
+        job.task.passthrough_env = vec!["HOME".to_owned(), "CARGO_HOME".to_owned()];
+        job.env = BTreeMap::from([
+            ("RUSTFLAGS".to_owned(), "-Dwarnings".to_owned()),
+            ("HOME".to_owned(), "/Users/alice".to_owned()),
+            ("CARGO_HOME".to_owned(), "/Users/alice/.cargo".to_owned()),
+            ("UNDECLARED".to_owned(), "ignored".to_owned()),
+        ]);
+        let alice = prepare_snapshot(&host, &job, &dir.path().join("s1")).unwrap();
+        assert_eq!(
+            alice.env.keys().collect::<Vec<_>>(),
+            ["CARGO_HOME", "HOME", "RUSTFLAGS"]
+        );
+        assert_eq!(alice.manifest.env.keys().collect::<Vec<_>>(), ["RUSTFLAGS"]);
+
+        job.env.insert("HOME".to_owned(), "/home/runner".to_owned());
+        job.env
+            .insert("CARGO_HOME".to_owned(), "/home/runner/.cargo".to_owned());
+        let ci = prepare_snapshot(&host, &job, &dir.path().join("s2")).unwrap();
+        assert_eq!(alice.key, ci.key);
+        assert_eq!(alice.fingerprint, ci.fingerprint);
+        assert_eq!(ci.env["HOME"], "/home/runner");
     }
 }

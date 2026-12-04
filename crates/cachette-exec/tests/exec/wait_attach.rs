@@ -76,3 +76,39 @@ fn wait_max_returns_still_running_the_job_survives_the_client_and_attach_replays
     client.attach_job(job_id, &mut again, &mut ignored).unwrap();
     assert!(String::from_utf8(again).unwrap().ends_with("last-line\n"));
 }
+
+#[test]
+fn finished_jobs_beyond_max_retained_jobs_are_pruned_on_daemon_start() {
+    let mut env = Env::new(2);
+    env.host.max_retained_jobs = 2;
+    std::fs::write(&env.host_toml, toml::to_string(&env.host).unwrap()).unwrap();
+    let repo = env.worktree("repo", &[]);
+
+    // Run 4 finished jobs on the first daemon.
+    let daemon = env.start_daemon();
+    let client = env.client();
+    let mut ids = Vec::new();
+    for i in 0..4 {
+        let submitted = client
+            .submit_job(job(
+                &repo,
+                &format!("j{i}"),
+                shell_task("true", TaskMode::Run),
+            ))
+            .unwrap();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        client
+            .attach_job(submitted.job_id, &mut out, &mut err)
+            .unwrap();
+        ids.push(submitted.job_id);
+    }
+    drop(daemon);
+
+    // Restarting the daemon prunes the 2 oldest finished job directories and keeps the 2 newest.
+    let _daemon2 = env.start_daemon();
+    let jobs_dir = env.state.join("jobs");
+    assert!(!jobs_dir.join(ids[0].to_string()).exists());
+    assert!(!jobs_dir.join(ids[1].to_string()).exists());
+    assert!(jobs_dir.join(ids[2].to_string()).exists());
+    assert!(jobs_dir.join(ids[3].to_string()).exists());
+}

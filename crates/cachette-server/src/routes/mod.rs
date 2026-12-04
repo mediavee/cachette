@@ -116,7 +116,10 @@ impl IntoResponseParts for ResponseTier {
 }
 
 #[derive(Clone, Copy)]
-struct BlobDownload;
+enum BlobDownload {
+    InMemory(usize),
+    Streamed,
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct Deadline(pub(crate) Instant);
@@ -185,35 +188,41 @@ async fn limits(State(app): State<Arc<App>>, mut request: Request, next: Next) -
         .extensions()
         .get::<ResponseTier>()
         .map(|extension| extension.0);
-    let track = response.extensions().get::<BlobDownload>().is_some();
+    let download = response.extensions().get::<BlobDownload>().copied();
     transfer
         .app
         .metrics
         .request(protocol, tier, response.status(), start.elapsed());
     let (mut parts, body) = response.into_parts();
-    if track {
-        parts.extensions.insert(Deadline(deadline));
-    }
-    let body = stream::try_unfold(
-        (body.into_data_stream(), transfer),
-        move |(mut body, transfer)| async move {
-            if track && Instant::now() >= deadline {
-                return Err(response_timeout());
-            }
-            match time::timeout_at(deadline, body.next()).await {
-                Ok(Some(Ok(bytes))) => {
-                    if track {
-                        transfer.app.metrics.read(protocol, bytes.len());
+    match download {
+        Some(BlobDownload::Streamed) => {
+            parts.extensions.insert(Deadline(deadline));
+            let body = stream::try_unfold(
+                (body.into_data_stream(), transfer),
+                move |(mut body, transfer)| async move {
+                    if Instant::now() >= deadline {
+                        return Err(response_timeout());
                     }
-                    Ok(Some((bytes, (body, transfer))))
-                }
-                Ok(Some(Err(error))) => Err(io::Error::other(error)),
-                Ok(None) => Ok(None),
-                Err(_) => Err(response_timeout()),
-            }
-        },
-    );
-    Response::from_parts(parts, Body::from_stream(body))
+                    match time::timeout_at(deadline, body.next()).await {
+                        Ok(Some(Ok(bytes))) => {
+                            transfer.app.metrics.read(protocol, bytes.len());
+                            Ok(Some((bytes, (body, transfer))))
+                        }
+                        Ok(Some(Err(error))) => Err(io::Error::other(error)),
+                        Ok(None) => Ok(None),
+                        Err(_) => Err(response_timeout()),
+                    }
+                },
+            );
+            Response::from_parts(parts, Body::from_stream(body))
+        }
+        Some(BlobDownload::InMemory(bytes)) => {
+            transfer.app.metrics.read(protocol, bytes);
+            parts.extensions.insert(Deadline(deadline));
+            Response::from_parts(parts, body)
+        }
+        None => Response::from_parts(parts, body),
+    }
 }
 
 fn response_timeout() -> io::Error {
