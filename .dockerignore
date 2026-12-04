@@ -1,5 +1,7 @@
-# The image is built from the two release binaries and nothing else: keep the context to them, so
-# target/ and .git never travel to the builder.
+# The image builds from the workspace manifests and sources only.
 *
-!dist/amd64/cachette
-!dist/arm64/cachette
+!Cargo.toml
+!Cargo.lock
+!crates/
+!dist/
+**/target

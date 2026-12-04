@@ -1,0 +1,117 @@
+name: Cachette
+description: >-
+  Install cachette, log in to a Cachette server with the GitHub OIDC token of the run, and
+  optionally run a cached task from cachette.toml.
+author: mediavee
+
+# The job needs `permissions: id-token: write` for the OIDC login.
+#
+#   - uses: mediavee/cachette/integrations/github-action@v2
+#     with:
+#       server-url: https://cache.example.com
+#       version: 2.0.0
+#       task: test
+#
+# Later steps see CACHETTE_SERVER and CACHETTE_TOKEN, so `cachette run`, Gradle, sccache and
+# Turborepo configured by `cachette setup` use the cache without further wiring.
+
+inputs:
+  server-url:
+    description: URL of the Cachette server.
+    required: true
+  version:
+    description: >-
+      Release to install, such as 2.0.0 (without the v), or `latest` for the newest stable release.
+      Prereleases must be named.
+    default: latest
+  install:
+    description: Set to `false` when `cachette` is already on the PATH.
+    default: "true"
+  token:
+    description: >-
+      A static token, instead of the OIDC login (for a server that has no OIDC policy). Pass a secret.
+    default: ""
+  audience:
+    description: The `aud` claim to request from GitHub. Defaults to the server URL.
+    default: ""
+  task:
+    description: Task of cachette.toml to run with `cachette run` after the login. Nothing runs when empty.
+    default: ""
+  working-directory:
+    description: Directory of the project, where cachette.toml lives.
+    default: .
+
+outputs:
+  tier:
+    description: Trust tier of the token (`blessed` or `swarm`); empty with a static token.
+    value: ${{ steps.login.outputs.tier }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install cachette
+      if: inputs.install == 'true'
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        case "$RUNNER_OS-$RUNNER_ARCH" in
+          Linux-X64) target=x86_64-unknown-linux-musl ;;
+          Linux-ARM64) target=aarch64-unknown-linux-musl ;;
+          macOS-ARM64) target=aarch64-apple-darwin ;;
+          *) echo "::error::no cachette release for $RUNNER_OS $RUNNER_ARCH"; exit 1 ;;
+        esac
+        repo=https://github.com/mediavee/cachette
+        if [ "$VERSION" = latest ]; then
+          # The redirect of /releases/latest names the newest stable tag, with no API call.
+          tag="$(curl -fsSL -o /dev/null -w '%{url_effective}' "$repo/releases/latest")"
+          VERSION="${tag##*/v}"
+        fi
+        VERSION="${VERSION#v}"
+        name="cachette-$VERSION-$target"
+        dir="$RUNNER_TEMP/cachette-install"
+        mkdir -p "$dir"
+        curl -fsSL --retry 3 -o "$dir/$name.tar.gz" "$repo/releases/download/v$VERSION/$name.tar.gz"
+        curl -fsSL --retry 3 -o "$dir/SHA256SUMS" "$repo/releases/download/v$VERSION/SHA256SUMS"
+        (cd "$dir" && grep " $name.tar.gz\$" SHA256SUMS > check.sha256 \
+          && { sha256sum -c check.sha256 2>/dev/null || shasum -a 256 -c check.sha256; })
+        tar -xzf "$dir/$name.tar.gz" -C "$dir"
+        echo "$dir/$name" >> "$GITHUB_PATH"
+
+    - name: Log in
+      id: login
+      shell: bash
+      env:
+        SERVER_URL: ${{ inputs.server-url }}
+        STATIC_TOKEN: ${{ inputs.token }}
+        AUDIENCE: ${{ inputs.audience }}
+      run: |
+        set -euo pipefail
+        echo "CACHETTE_SERVER=$SERVER_URL" >> "$GITHUB_ENV"
+        echo "tier=" >> "$GITHUB_OUTPUT"
+        if [ -n "$STATIC_TOKEN" ]; then
+          echo "::add-mask::$STATIC_TOKEN"
+          echo "CACHETTE_TOKEN=$STATIC_TOKEN" >> "$GITHUB_ENV"
+          exit 0
+        fi
+        # The token only ever goes to a file, never to the log, and is masked before it is exported.
+        response="$(mktemp)"
+        trap 'rm -f "$response"' EXIT
+        if cachette oidc-login --server "$SERVER_URL" ${AUDIENCE:+--audience "$AUDIENCE"} > "$response"; then
+          token="$(sed -n 's/^token=//p' "$response")"
+          echo "::add-mask::$token"
+          echo "CACHETTE_TOKEN=$token" >> "$GITHUB_ENV"
+          sed -n 's/^tier=/tier=/p' "$response" >> "$GITHUB_OUTPUT"
+        else
+          # A pull request from a fork has no id-token: the build goes on, without the shared cache.
+          echo "::warning::OIDC login failed (is \`permissions: id-token: write\` set?): continuing without the shared cache"
+        fi
+
+    - name: Run the task
+      if: inputs.task != ''
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        TASK: ${{ inputs.task }}
+      run: cachette run "$TASK"

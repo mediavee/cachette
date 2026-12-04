@@ -1,0 +1,82 @@
+# Configuration of `cachette serve`.
+#
+# Every key has a line here with its built-in default; uncomment one only to change it. An
+# unknown key stops the server at start, so a typo cannot go unnoticed.
+#
+# Precedence, lowest first: built-in default, this file, `CACHETTE_*` environment variable
+# (CACHETTE_LISTEN, CACHETTE_DATA_DIR, CACHETTE_TOKENS, ...), command-line flag.
+# Sizes read 20GiB or a number of bytes; durations read 30s, 5m or 24h.
+
+# Address to listen on. Loopback by default; listening on every address exposes the cache to the
+# whole network, so keep it behind a VPN or a firewall, or serve HTTPS (below). Port 0 picks a
+# free port, which is for tests.
+listen = "127.0.0.1:8080"
+
+# The cache directory. Under the systemd unit it must be /var/lib/cachette, the only path the
+# sandbox lets the service write. Keep it on a local filesystem.
+data_dir = "/var/lib/cachette"
+
+# Each tenant has two tiers. `blessed` holds results of trusted builds (protected refs) and is the
+# only tier that `blessed` tokens read; `swarm` holds results of branches and pull requests.
+# Payload budget per tenant and per tier:
+# blessed_max_size = "20GiB"
+# swarm_max_size = "10GiB"
+
+# Largest single upload, and the space reserved for unfinished ones:
+# max_object_size = "1GiB"
+# max_inflight_bytes = "2GiB"
+
+# Free space the volume must keep: a write that would eat into it is refused.
+# min_free_disk = "1GiB"
+
+# Live `swarm` payload one author may hold, and how long a `swarm` entry lives.
+# swarm_author_quota = "2GiB"
+# swarm_default_ttl = "24h"
+
+# `durable` syncs every object before acknowledging it; `fast` relies on startup reconciliation
+# after a crash and writes faster.
+# durability = "durable"
+
+# Limits on clients.
+# max_connections = 256
+# max_concurrent_transfers = 64
+# io_concurrency = 16
+# request_timeout = "120s"
+
+# HTTPS: both files are PEM. Without them the server speaks cleartext HTTP, which sends tokens in
+# the clear: only acceptable where the path is already encrypted.
+# [tls]
+# cert_path = "/etc/cachette/tls.pem"
+# key_path = "/etc/cachette/tls.key"
+
+# Static credentials. The tenant and author are assigned here, never by the client. Roles:
+#   read     reads both tiers, writes nothing
+#   swarm    reads both tiers, writes `swarm`
+#   blessed  reads and writes `blessed` only
+#   admin    reads both tiers, writes `blessed`, purges
+# The secret is the Bearer token (sccache, Turborepo, `cachette exec`) or the Basic password
+# (Gradle). Generate one with `openssl rand -hex 32`. `--tokens <file>` (or CACHETTE_TOKENS)
+# replaces this list with the `[[tokens]]` of another file, which keeps secrets out of this one.
+[[tokens]]
+name = "ci-main"
+tenant = "acme"
+author = "ci"
+role = "blessed"
+secret = "replace-with-openssl-rand-hex-32"
+
+[[tokens]]
+name = "developers"
+tenant = "acme"
+author = "dev"
+role = "swarm"
+secret = "replace-with-another-secret"
+
+# GitHub Actions OIDC: a workflow trades its identity token for a short-lived Cachette token with
+# `cachette oidc-login`. Runs on a protected ref of a listed repository get `blessed`; every other
+# run of that repository gets `swarm`. Tenants are named `github-<repository_id>`.
+# [oidc]
+# repository_ids = ["123456789"]
+# audience = "https://cache.example.com"
+# allowed_events = ["push", "schedule", "release", "workflow_dispatch"]
+# require_protected_ref = true
+# token_ttl_secs = 3600

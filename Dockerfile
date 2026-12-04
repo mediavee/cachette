@@ -1,43 +1,55 @@
 # syntax=docker/dockerfile:1
 #
-# Runtime image: the static musl binary and nothing else. The release workflow extracts the very
-# binaries it publishes into dist/<amd64|arm64>/cachette, then builds this file from them. There is no
-# compiler stage on purpose: the image holds what the archives hold, byte for byte.
+# Static musl build in one image: `cachette` and nothing else in the final layer.
 #
-# Run it with the settings as environment variables, `CACHETTE_MAX_SIZE` and a token being the only
-# mandatory ones (`CACHETTE_TOKENS="ci:write:...,dev:read:..."`):
+#   docker build -t cachette .
+#   docker run -d --stop-timeout 60 -p 8080:8080 -v cachette-data:/data \
+#     -v "$PWD/tokens.toml:/etc/cachette/tokens.toml:ro" \
+#     -e CACHETTE_TOKENS=/etc/cachette/tokens.toml cachette
 #
-#   docker run -v cachette-data:/data -p 5071:5071 -e CACHETTE_MAX_SIZE=20GiB \
-#     -e CACHETTE_TOKENS=... --stop-timeout 120 ghcr.io/mediavee/cachette
-#
-# `--stop-timeout` matters: on SIGTERM the server drains and syncs the disk, and under the default
-# `purge-on-crash` durability a stop that reaches SIGKILL empties the cache at the next start.
-# Docker's default of 10 s is shorter than the server's own 30 s drain.
+# `--stop-timeout` matters: on SIGTERM the server drains in-flight requests for up to 30 s, and
+# Docker's default of 10 s would SIGKILL it first.
 
-# Scratch has no shell, so /data is made here, on the build host's architecture (no emulation).
-FROM --platform=$BUILDPLATFORM busybox:1.37 AS data
+ARG SOURCE=build
+
+FROM rust:1-alpine AS build
+# A C compiler for the bundled SQLite, ring and mimalloc, all built against musl.
+RUN apk add --no-cache build-base
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target \
+    cargo build --release --locked -p cachette-cli \
+    && cp target/release/cachette /cachette \
+    # Scratch has no shell: the data directory is made here.
+    && mkdir /data
+
+# Packages prebuilt static musl binaries (compiled natively in CI) without QEMU emulation.
+FROM --platform=$BUILDPLATFORM alpine:3 AS prebuilt
+ARG TARGETPLATFORM
+COPY dist/${TARGETPLATFORM}/cachette /cachette
 RUN mkdir /data
 
+FROM ${SOURCE} AS artifact
+
 FROM scratch
-ARG TARGETARCH
-
 LABEL org.opencontainers.image.title="cachette" \
-      org.opencontainers.image.description="Remote build cache server for Gradle and sccache" \
+      org.opencontainers.image.description="Multi-protocol build and action cache with strict trust domains" \
       org.opencontainers.image.source="https://github.com/mediavee/cachette" \
-      org.opencontainers.image.licenses="MIT"
+      org.opencontainers.image.licenses="MIT OR Apache-2.0"
 
-# Numeric: scratch has no /etc/passwd to resolve a name from. The data directory belongs to this
-# user, so a fresh named volume (which copies the image's ownership) is writable.
-COPY --from=data --chown=65532:65532 /data /data
-COPY --chmod=0555 dist/${TARGETARCH}/cachette /cachette
+# Numeric: scratch has no /etc/passwd. A fresh named volume copies this ownership.
+COPY --from=artifact --chown=65532:65532 /data /data
+COPY --from=artifact --chmod=0555 /cachette /cachette
 USER 65532:65532
 
-# The binary listens on 127.0.0.1 by default, which no published port can reach.
-ENV CACHETTE_LISTEN=0.0.0.0:5071 \
+# Loopback by default, which no published port can reach.
+ENV CACHETTE_LISTEN=0.0.0.0:8080 \
     CACHETTE_DATA_DIR=/data
-
 VOLUME /data
-EXPOSE 5071
+EXPOSE 8080
 
-# Exec form, so cachette is PID 1 and receives the SIGTERM itself.
+# Exec form: cachette is PID 1 and receives SIGTERM itself.
 ENTRYPOINT ["/cachette"]
+CMD ["serve"]

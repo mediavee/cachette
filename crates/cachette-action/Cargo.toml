@@ -1,0 +1,26 @@
+[package]
+name = "cachette-action"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+blake3.workspace = true
+cachette-core.workspace = true
+globset.workspace = true
+reflink-copy.workspace = true
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tar.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+ureq.workspace = true
+uuid.workspace = true
+zstd.workspace = true
