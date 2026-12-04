@@ -83,9 +83,9 @@ install -m 0755 target/release/cachette /usr/local/bin/cachette
 
 ```sh
 docker build -t cachette .
-docker run --rm -p 8080:8080 -v cachette-data:/var/lib/cachette \
+docker run --rm --stop-timeout 60 -p 8080:8080 -v cachette-data:/data \
   -v "$PWD/contrib/cachette-server.example.toml:/etc/cachette/server.toml:ro" \
-  cachette serve --config /etc/cachette/server.toml --listen 0.0.0.0:8080
+  cachette serve --config /etc/cachette/server.toml --listen 0.0.0.0:8080 --data-dir /data
 ```
 
 Prebuilt tarballs with `SHA256SUMS` for `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, and `aarch64-apple-darwin` are published on GitHub Releases.

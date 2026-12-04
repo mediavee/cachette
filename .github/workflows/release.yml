@@ -159,6 +159,20 @@ jobs:
       VERSION: ${{ needs.plan.outputs.version }}
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: archive-*-unknown-linux-musl
+          path: release-archives
+          merge-multiple: true
+      - name: Stage native static binaries
+        run: |
+          set -euo pipefail
+          mkdir -p dist/linux/amd64 dist/linux/arm64
+          tar -xzf "release-archives/cachette-$VERSION-x86_64-unknown-linux-musl.tar.gz" -C "$RUNNER_TEMP"
+          cp "$RUNNER_TEMP/cachette-$VERSION-x86_64-unknown-linux-musl/cachette" dist/linux/amd64/cachette
+          tar -xzf "release-archives/cachette-$VERSION-aarch64-unknown-linux-musl.tar.gz" -C "$RUNNER_TEMP"
+          cp "$RUNNER_TEMP/cachette-$VERSION-aarch64-unknown-linux-musl/cachette" dist/linux/arm64/cachette
+          chmod 0755 dist/linux/amd64/cachette dist/linux/arm64/cachette
       - uses: docker/setup-buildx-action@v4
       - if: needs.plan.outputs.publish == 'true'
         uses: docker/login-action@v4
@@ -171,6 +185,7 @@ jobs:
         with:
           context: .
           platforms: linux/amd64
+          build-args: SOURCE=prebuilt
           load: true
           tags: cachette:smoke
           provenance: false
@@ -200,12 +215,13 @@ jobs:
             [ "$LATEST" = true ] && echo "$IMAGE:latest"
             echo EOF
           } >> "$GITHUB_OUTPUT"
-      # Without `push`, this still builds both architectures: a dry run proves the arm64 image too.
+      # Packages both architectures from the native static binaries built above (no QEMU compilation).
       - name: Build the multi-arch image
         uses: docker/build-push-action@v7
         with:
           context: .
           platforms: linux/amd64,linux/arm64
+          build-args: SOURCE=prebuilt
           push: ${{ needs.plan.outputs.publish == 'true' }}
           tags: ${{ steps.tags.outputs.list }}
           labels: org.opencontainers.image.version=${{ needs.plan.outputs.version }}

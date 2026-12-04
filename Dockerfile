@@ -10,6 +10,8 @@
 # `--stop-timeout` matters: on SIGTERM the server drains in-flight requests for up to 30 s, and
 # Docker's default of 10 s would SIGKILL it first.
 
+ARG SOURCE=build
+
 FROM rust:1-alpine AS build
 # A C compiler for the bundled SQLite, ring and mimalloc, all built against musl.
 RUN apk add --no-cache build-base
@@ -23,6 +25,14 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     # Scratch has no shell: the data directory is made here.
     && mkdir /data
 
+# Packages prebuilt static musl binaries (compiled natively in CI) without QEMU emulation.
+FROM --platform=$BUILDPLATFORM alpine:3 AS prebuilt
+ARG TARGETPLATFORM
+COPY dist/${TARGETPLATFORM}/cachette /cachette
+RUN mkdir /data
+
+FROM ${SOURCE} AS artifact
+
 FROM scratch
 LABEL org.opencontainers.image.title="cachette" \
       org.opencontainers.image.description="Distributed build cache and local job supervisor" \
@@ -30,8 +40,8 @@ LABEL org.opencontainers.image.title="cachette" \
       org.opencontainers.image.licenses="MIT OR Apache-2.0"
 
 # Numeric: scratch has no /etc/passwd. A fresh named volume copies this ownership.
-COPY --from=build --chown=65532:65532 /data /data
-COPY --from=build --chmod=0555 /cachette /cachette
+COPY --from=artifact --chown=65532:65532 /data /data
+COPY --from=artifact --chmod=0555 /cachette /cachette
 USER 65532:65532
 
 # Loopback by default, which no published port can reach.
