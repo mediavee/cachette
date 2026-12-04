@@ -87,16 +87,15 @@ Pass the bearer token via `--remote_header="Authorization=Bearer $CACHETTE_TOKEN
 
 ## 5. Cachette Action & Control API (`/api/v1/*`)
 
-Used by `cachette exec`, `cachette supersede`, `cachette purge-author`, and `cachette oidc-login`:
+Used by `cachette run`, `cachette purge-author`, and `cachette oidc-login`:
 
 | Method & Path | Purpose |
 | :--- | :--- |
-| `POST /api/v1/exec/claim` | Acquire a cross-host execution lease (`Granted { attempt_id, lease_secs, lease_token }`, `Cached { verdict }`, or `Busy { holder_host_id, retry_after_ms }`). |
+| `POST /api/v1/exec/claim` | Acquire a cross-host singleflight lease (`Granted { attempt_id, lease_secs, lease_token }`, `Cached { verdict }`, or `Busy { holder_host_id, retry_after_ms }`). |
 | `PUT /api/v1/actions/{key}/outputs` | Upload `outputs.tar.zst` fenced by `x-cachette-attempt-id` and `x-cachette-lease-token`. |
 | `POST /api/v1/exec/complete` | Publish an `ActionVerdict` fenced by `attempt_id` and `lease_token`. |
 | `GET /api/v1/actions/{key}/verdict` | Fetch a cached `ActionVerdict` (respects role tier visibility). |
 | `GET /api/v1/actions/{key}/outputs` | Download `outputs.tar.zst` (client verifies BLAKE3 against `verdict.outputs_hash`). |
-| `POST /api/v1/exec/supersede` | Advance lineage generation and invalidate leases of older generations. |
 | `POST /api/v1/flakes` / `GET /api/v1/flakes` | Report or list paginated flake events (tier-isolated, bounded to 1 000 per tier). |
 | `POST /api/v1/auth/oidc` | Exchange a GitHub Actions OIDC JWT for a short-lived Cachette bearer token. |
 | `POST /api/v1/admin/purge` | (`admin` role only) Purge `swarm` entries of one author within the caller's tenant. |
@@ -106,4 +105,4 @@ Used by `cachette exec`, `cachette supersede`, `cachette purge-author`, and `cac
 ## 6. Operations Endpoints
 
 * `GET /healthz` — Unauthenticated JSON liveness probe: `{"status":"ok","version":"..."}`.
-* `GET /metrics` — Prometheus text exposition format with pre-registered counters, gauges, and histograms (`cachette_http_requests_total`, `cachette_http_request_duration_seconds`, `cachette_bytes_read_total`, `cachette_bytes_written_total`, `cachette_active_connections`, `cachette_active_transfers`, `cachette_evictions_total`).
+* `GET /metrics` — Prometheus text exposition format with pre-registered counters, gauges, and histograms (`cachette_requests_total`, `cachette_request_duration_seconds`, `cachette_read_bytes_total`, `cachette_written_bytes_total`, `cachette_connections`, `cachette_transfers`, `cachette_evictions_total`, `cachette_claims_total`, `cachette_flakes_total`).
