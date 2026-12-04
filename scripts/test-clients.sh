@@ -139,13 +139,13 @@ EOF
 
   # Warmup write as blessed
   SCCACHE_SERVER_PORT="$port" \
-  SCCACHE_WEBDAV_ENDPOINT="$ADDR/sccache" \
+  SCCACHE_WEBDAV_ENDPOINT="$ADDR/sccache/" \
   SCCACHE_WEBDAV_TOKEN="blessed-test-secret" \
   SCCACHE_WEBDAV_DISABLE_CREATE_DIR=true \
   SCCACHE_NO_DAEMON=0 \
   RUSTC_WRAPPER=sccache \
   CARGO_INCREMENTAL=0 \
-  CARGO_TARGET_DIR="$WORK/target-a" \
+  CARGO_TARGET_DIR="$WORK/target" \
   cargo build --manifest-path "$WORK/rs/Cargo.toml" >/dev/null 2>&1
 
   # sccache uploads compiled artifacts asynchronously in its daemon after rustc exits:
@@ -168,15 +168,19 @@ EOF
     exit 1
   fi
 
-  # Cold second target dir reading as swarm (no local disk cache, webdav only)
+  # Wipe target completely so nothing can come from local disk; reuse the same path so both
+  # sccache 0.19 (which hashes `-L dependency=<target>/debug/deps`) and 0.20+ produce the same key.
+  rm -rf "$WORK/target"
+
+  # Cold build reading as swarm (no local disk cache, webdav only)
   SCCACHE_SERVER_PORT="$port" \
-  SCCACHE_WEBDAV_ENDPOINT="$ADDR/sccache" \
+  SCCACHE_WEBDAV_ENDPOINT="$ADDR/sccache/" \
   SCCACHE_WEBDAV_TOKEN="swarm-test-secret" \
   SCCACHE_WEBDAV_RW_MODE=READ_ONLY \
   SCCACHE_WEBDAV_DISABLE_CREATE_DIR=true \
   RUSTC_WRAPPER=sccache \
   CARGO_INCREMENTAL=0 \
-  CARGO_TARGET_DIR="$WORK/target-b" \
+  CARGO_TARGET_DIR="$WORK/target" \
   cargo build --manifest-path "$WORK/rs/Cargo.toml" >/dev/null 2>&1
 
   stats="$(SCCACHE_SERVER_PORT="$port" sccache --show-stats)"
