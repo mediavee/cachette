@@ -7,10 +7,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use cachette_core::config::RepoConfig;
 
-use crate::cli::{InitArgs, SetupArgs, StateArgs};
-use crate::common::{
-    config_dir, find_repo_config, home_dir, load_host, out, working_dir, write_atomic,
-};
+use crate::cli::{InitArgs, SetupArgs};
+use crate::common::{config_dir, find_repo_config, home_dir, out, working_dir, write_atomic};
 
 const CONFIG_FILE: &str = "cachette.toml";
 
@@ -64,13 +62,13 @@ passthrough_env = ["PATH", "HOME", "GOPATH", "GOCACHE", "GOMODCACHE", "TMPDIR"]
 go = ["go", "version"]
 "#;
 
-// Dependencies live in the worktree (`node_modules`, a virtualenv), outside any declared input:
-// these tasks get the slot and the detached execution, not the cache.
-const NODE_BUILD: &str = "mode = \"run\"\ncmd = [\"npm\", \"run\", \"build\"]\n";
-const NODE_TEST: &str = "mode = \"run\"\ncmd = [\"npm\", \"test\"]\n";
-const TURBO_BUILD: &str = "mode = \"run\"\ncmd = [\"npx\", \"turbo\", \"run\", \"build\"]\n";
-const TURBO_TEST: &str = "mode = \"run\"\ncmd = [\"npx\", \"turbo\", \"run\", \"test\"]\n";
-const PYTHON_TEST: &str = "mode = \"run\"\ncmd = [\"python\", \"-m\", \"pytest\"]\n";
+const PYTHON_TEST: &str = r#"mode = "check"
+cmd = ["python", "-m", "pytest"]
+inputs = ["pyproject.toml", "pytest.ini", "requirements*.txt", "uv.lock", "poetry.lock", "src/**", "tests/**"]
+passthrough_env = ["PATH", "HOME", "VIRTUAL_ENV", "PYTHONPATH", "TMPDIR"]
+[tasks.NAME.probes]
+python = ["python", "--version"]
+"#;
 
 fn detect(dir: &Path) -> Vec<Ecosystem> {
     let has = |name: &str| dir.join(name).exists();
@@ -85,17 +83,6 @@ fn detect(dir: &Path) -> Vec<Ecosystem> {
         found.push(Ecosystem {
             name: "gradle",
             tasks: vec![("build", GRADLE_BUILD)],
-        });
-    }
-    if has("turbo.json") {
-        found.push(Ecosystem {
-            name: "turbo",
-            tasks: vec![("build", TURBO_BUILD), ("test", TURBO_TEST)],
-        });
-    } else if has("package.json") {
-        found.push(Ecosystem {
-            name: "node",
-            tasks: vec![("build", NODE_BUILD), ("test", NODE_TEST)],
         });
     }
     if has("go.mod") {
@@ -360,13 +347,6 @@ pub(crate) fn setup(args: &SetupArgs) -> Result<()> {
         let cwd = working_dir(None)?;
         server = find_repo_config(&cwd)?.and_then(|(_, config)| config.server_url);
     }
-    if server.is_none() {
-        let state = StateArgs {
-            state_dir: None,
-            host_config: None,
-        };
-        server = load_host(&state)?.config.server_url;
-    }
     let server = server
         .filter(|url| !url.is_empty())
         .context("no server: pass --server <URL>")?;
@@ -401,14 +381,6 @@ mod tests {
                 Ecosystem {
                     name: "gradle",
                     tasks: vec![("build", GRADLE_BUILD)],
-                },
-                Ecosystem {
-                    name: "node",
-                    tasks: vec![("test", NODE_TEST)],
-                },
-                Ecosystem {
-                    name: "turbo",
-                    tasks: vec![("build", TURBO_BUILD)],
                 },
                 Ecosystem {
                     name: "python",

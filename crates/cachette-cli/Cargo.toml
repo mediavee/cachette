@@ -17,8 +17,8 @@ workspace = true
 anyhow.workspace = true
 base64.workspace = true
 bytesize.workspace = true
+cachette-action.workspace = true
 cachette-core.workspace = true
-cachette-exec.workspace = true
 cachette-server.workspace = true
 cachette-store.workspace = true
 clap.workspace = true
@@ -30,7 +30,6 @@ toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 ureq.workspace = true
-uuid.workspace = true
 
 [target.'cfg(target_env = "musl")'.dependencies]
 mimalloc.workspace = true

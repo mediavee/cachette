@@ -11,7 +11,7 @@
 #   test:
 #     extends: .cachette
 #     script:
-#       - cachette exec test
+#       - cachette run test
 #
 # GitLab has no OIDC policy on the server side yet: the credential is a static token. Give
 # protected branches a `blessed` token and the other pipelines a `swarm` one, by scoping the
@@ -20,12 +20,6 @@
 variables:
   CACHETTE_VERSION: ""
   CACHETTE_SERVER: ""
-  # Short on purpose: the daemon socket lives in it, and Unix socket paths are limited to ~100 bytes.
-  CACHETTE_STATE_DIR: /tmp/cachette-state
-  CACHETTE_REPO: $CI_PROJECT_PATH
-  CACHETTE_LINEAGE: $CI_COMMIT_REF_SLUG
-  CACHETTE_GEN: $CI_PIPELINE_IID
-  CACHETTE_REF: $CI_COMMIT_REF_NAME
 
 .cachette-install:
   script:

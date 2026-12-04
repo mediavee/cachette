@@ -2,18 +2,16 @@
 """Reproducible local performance & RSS benchmark for Cachette v2.
 
 Measures:
-  1. Release binary size and CLI cold start (`cachette --version`, `cachette status`).
-  2. Local execution overhead (`cachette exec -- true` warm daemon).
-  3. HTTP store throughput & p50/p95 latency (GET / PUT at 4 KiB, 64 KiB, 1 MiB, 32 MiB)
-     over loopback HTTP/1.1 keep-alive, plus live peak RSS sampling during 64x32 MiB GETs.
+  1. Release binary size and CLI cold start (`cachette --version`, `cachette run` cache hit).
+  2. HTTP store throughput & p50/p95 latency (GET / PUT at 4 KiB, 64 KiB, 1 MiB, 32 MiB)
+     over loopback HTTP/1.1 keep-alive, plus live peak RSS sampling during 64x32 MiB GETs,
+     comparing both `--durability fast` and `--durability durable`.
 """
 
 import concurrent.futures
 import http.client
 import os
 import shutil
-import signal
-import socket
 import statistics
 import subprocess
 import sys
@@ -30,51 +28,16 @@ def sample_rss_mib(pid: int) -> float:
         return 0.0
 
 
-def measure_cmd(cmd: list[str], runs: int = 15, env: dict | None = None) -> tuple[float, float]:
+def measure_cmd(cmd: list[str], runs: int = 15, env: dict | None = None, cwd: str | None = None) -> tuple[float, float]:
     times = []
     for _ in range(3):
-        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, check=True)
+        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, cwd=cwd, check=True)
     for _ in range(runs):
         t0 = time.perf_counter()
-        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, check=True)
+        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, cwd=cwd, check=True)
         times.append((time.perf_counter() - t0) * 1000.0)
     times.sort()
     return statistics.median(times), times[int(len(times) * 0.95)]
-
-
-def stop_daemon(state_dir: str) -> None:
-    """Stops the daemon that `cachette exec` started on demand in `state_dir`.
-
-    The daemon detaches from its client by design, so nothing else ends it: left alone it would
-    outlive the benchmark as an orphan `__daemon` holding a deleted state directory.
-    """
-    pid = None
-    try:
-        with open(os.path.join(state_dir, "daemon.pid")) as f:
-            pid = int(f.read().strip())
-    except (OSError, ValueError):
-        pass
-    try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-            s.settimeout(5)
-            s.connect(os.path.join(state_dir, "daemon.sock"))
-            s.sendall(b'{"type":"shutdown"}\n')
-            s.recv(256)
-    except OSError:
-        pass
-    if pid is None:
-        return
-    deadline = time.time() + 5
-    while time.time() < deadline:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return
-        time.sleep(0.05)
-    try:
-        os.kill(pid, signal.SIGTERM)
-    except ProcessLookupError:
-        pass
 
 
 def http_bench(host: str, port: int, path: str, method: str, payload: bytes,
@@ -111,7 +74,6 @@ def http_bench(host: str, port: int, path: str, method: str, payload: bytes,
                 else:
                     conn.request("PUT", p, body=payload, headers=headers)
                 resp = conn.getresponse()
-                # Drain full body in 64 KiB chunks so memory stays flat in bench client too.
                 while resp.read(65536):
                     pass
                 if resp.status not in (200, 201, 204):
@@ -150,6 +112,42 @@ def http_bench(host: str, port: int, path: str, method: str, payload: bytes,
     }
 
 
+def start_server(bin_path: str, data_dir: str, tokens: str, durability: str, work: str):
+    out_path = os.path.join(work, f"srv-{durability}.out")
+    err_path = os.path.join(work, f"srv-{durability}.err")
+    out_f = open(out_path, "w")
+    err_f = open(err_path, "w")
+    proc = subprocess.Popen(
+        [
+            bin_path, "serve",
+            "--listen", "127.0.0.1:0",
+            "--data-dir", data_dir,
+            "--tokens", tokens,
+            "--blessed-max-size", "2GiB",
+            "--swarm-max-size", "1GiB",
+            "--min-free-disk", "1MiB",
+            "--durability", durability,
+        ],
+        stdout=out_f,
+        stderr=err_f,
+    )
+    addr = ""
+    for _ in range(100):
+        with open(out_path) as rf:
+            for line in rf:
+                if line.startswith("listening "):
+                    addr = line.strip().split(" ", 1)[1]
+                    break
+        if addr:
+            break
+        time.sleep(0.05)
+    if not addr:
+        proc.kill()
+        raise RuntimeError(f"{durability} server failed to start")
+    host, port_s = addr.split("://", 1)[1].rsplit(":", 1)
+    return proc, addr, host, int(port_s)
+
+
 def main():
     bin_path = sys.argv[1] if len(sys.argv) > 1 else "target/release/cachette"
     bin_path = os.path.abspath(bin_path)
@@ -158,18 +156,25 @@ def main():
 
     work = tempfile.mkdtemp(prefix="cachette-bench-", dir="/tmp")
     server = None
-    state_dir = os.path.join(work, "state")
     try:
-        os.makedirs(state_dir, exist_ok=True)
+        cache_dir = os.path.join(work, "cache")
+        repo_dir = os.path.join(work, "repo")
+        os.makedirs(os.path.join(repo_dir, "src"), exist_ok=True)
+        with open(os.path.join(repo_dir, "src", "main.txt"), "w") as f:
+            f.write("hello cachette\n")
+        with open(os.path.join(repo_dir, "cachette.toml"), "w") as f:
+            f.write(
+                'version = 1\n[tasks.check]\nmode = "check"\ncmd = ["/usr/bin/true"]\ninputs = ["src/**"]\n'
+            )
         env = os.environ.copy()
-        env["CACHETTE_STATE_DIR"] = state_dir
+        env["CACHETTE_CACHE_DIR"] = cache_dir
 
         v_med, v_p95 = measure_cmd([bin_path, "--version"], env=env)
-        s_med, s_p95 = measure_cmd([bin_path, "status"], env=env)
-        e_med, e_p95 = measure_cmd([bin_path, "exec", "--", "/usr/bin/true"], env=env)
-        print(f"CLI --version : median {v_med:.2f} ms (p95 {v_p95:.2f} ms)")
-        print(f"CLI status    : median {s_med:.2f} ms (p95 {s_p95:.2f} ms)")
-        print(f"CLI exec true : median {e_med:.2f} ms (p95 {e_p95:.2f} ms)")
+        h_med, h_p95 = measure_cmd([bin_path, "run", "check"], env=env, cwd=repo_dir)
+        m_med, m_p95 = measure_cmd([bin_path, "run", "check", "--no-cache"], env=env, cwd=repo_dir)
+        print(f"CLI --version      : median {v_med:.2f} ms (p95 {v_p95:.2f} ms)")
+        print(f"CLI run (hit)      : median {h_med:.2f} ms (p95 {h_p95:.2f} ms)")
+        print(f"CLI run (miss/CoW) : median {m_med:.2f} ms (p95 {m_p95:.2f} ms)")
 
         tokens = os.path.join(work, "tokens.toml")
         with open(tokens, "w") as f:
@@ -178,42 +183,9 @@ def main():
             )
         data_dir = os.path.join(work, "data")
         os.makedirs(data_dir, exist_ok=True)
-        out_path = os.path.join(work, "srv.out")
-        err_path = os.path.join(work, "srv.err")
-        out_f = open(out_path, "w")
-        err_f = open(err_path, "w")
-        server = subprocess.Popen(
-            [
-                bin_path, "serve",
-                "--listen", "127.0.0.1:0",
-                "--data-dir", data_dir,
-                "--tokens", tokens,
-                "--blessed-max-size", "2GiB",
-                "--swarm-max-size", "1GiB",
-                "--min-free-disk", "1MiB",
-                "--durability", "fast",
-            ],
-            stdout=out_f,
-            stderr=err_f,
-        )
-        addr = ""
-        for _ in range(100):
-            with open(out_path) as rf:
-                for line in rf:
-                    if line.startswith("listening "):
-                        addr = line.strip().split(" ", 1)[1]
-                        break
-            if addr:
-                break
-            time.sleep(0.05)
-        if not addr:
-            raise RuntimeError("server failed to start")
-        host_port = addr.split("://", 1)[1]
-        host, port_s = host_port.rsplit(":", 1)
-        port = int(port_s)
+        server, addr, host, port = start_server(bin_path, data_dir, tokens, "fast", work)
         print(f"Server listening on {addr} (idle RSS: {sample_rss_mib(server.pid):.1f} MiB)")
 
-        # Seed objects for GET tests
         sizes = [
             ("4 KiB", 4 * 1024, 16, 1600, 16, 400),
             ("64 KiB", 64 * 1024, 16, 1200, 16, 320),
@@ -238,44 +210,12 @@ def main():
             print(f"| GET | {label} | {g_c} | {g['reqs']} | {g['rps']:.0f} | {g['mib_s']:.0f} | {g['p50_ms']:.2f} | {g['p95_ms']:.2f} | {g['peak_rss_mib']:.1f} | {g['errors']} |")
             p = http_bench(host, port, f"/gradle/put-{sz}", "PUT", payload, "bench-secret", p_c, p_n, server.pid)
             print(f"| PUT (fast) | {label} | {p_c} | {p['reqs']} | {p['rps']:.0f} | {p['mib_s']:.0f} | {p['p50_ms']:.2f} | {p['p95_ms']:.2f} | {p['peak_rss_mib']:.1f} | {p['errors']} |")
-        # Also measure PUT with --durability durable (fsync + SQLite synchronous=FULL) honestly.
+
         server.terminate()
         server.wait(timeout=10)
-        server = None
         durable_dir = os.path.join(work, "data-durable")
         os.makedirs(durable_dir, exist_ok=True)
-        out_path2 = os.path.join(work, "srv-durable.out")
-        err_path2 = os.path.join(work, "srv-durable.err")
-        out_f2 = open(out_path2, "w")
-        err_f2 = open(err_path2, "w")
-        server = subprocess.Popen(
-            [
-                bin_path, "serve",
-                "--listen", "127.0.0.1:0",
-                "--data-dir", durable_dir,
-                "--tokens", tokens,
-                "--blessed-max-size", "2GiB",
-                "--swarm-max-size", "1GiB",
-                "--min-free-disk", "1MiB",
-                "--durability", "durable",
-            ],
-            stdout=out_f2,
-            stderr=err_f2,
-        )
-        addr2 = ""
-        for _ in range(100):
-            with open(out_path2) as rf:
-                for line in rf:
-                    if line.startswith("listening "):
-                        addr2 = line.strip().split(" ", 1)[1]
-                        break
-            if addr2:
-                break
-            time.sleep(0.05)
-        if not addr2:
-            raise RuntimeError("durable server failed to start")
-        host2, port_s2 = addr2.split("://", 1)[1].rsplit(":", 1)
-        port2 = int(port_s2)
+        server, _, host2, port2 = start_server(bin_path, durable_dir, tokens, "durable", work)
         for label, sz, p_c, p_n in [
             ("4 KiB", 4 * 1024, 16, 160),
             ("1 MiB", 1024 * 1024, 16, 64),
@@ -284,7 +224,6 @@ def main():
             d = http_bench(host2, port2, f"/gradle/dur-{sz}", "PUT", payload, "bench-secret", p_c, p_n, server.pid)
             print(f"| PUT (durable) | {label} | {p_c} | {d['reqs']} | {d['rps']:.0f} | {d['mib_s']:.0f} | {d['p50_ms']:.2f} | {d['p95_ms']:.2f} | {d['peak_rss_mib']:.1f} | {d['errors']} |")
     finally:
-        stop_daemon(state_dir)
         if server is not None:
             server.terminate()
             try:

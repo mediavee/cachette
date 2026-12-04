@@ -513,39 +513,6 @@ mod integration {
     }
 
     #[tokio::test]
-    async fn claim_of_new_generation_fences_previous_leader() {
-        let fx = Fixture::new();
-        let (server, client) = fx.start().await;
-        let key = ContentHash::of(b"same-action");
-        let claim = |generation, host| {
-            json!({
-                "action_key": key, "host_id": host, "task_name": "test", "lease_secs": 60,
-                "lineage": {"repo":"repo", "lineage":"pr-1", "task":"test", "generation":generation, "protected_ref":false}
-            })
-        };
-        let path = "/api/v1/exec/claim";
-        let first = client
-            .json("POST", path, Some(SWARM), &claim(1, "first"))
-            .await
-            .json();
-        assert_eq!(first["status"], "granted");
-        let next = client
-            .json("POST", path, Some(SWARM), &claim(2, "next"))
-            .await
-            .json();
-        assert_eq!(next["status"], "granted");
-        assert_ne!(first["attempt_id"], next["attempt_id"]);
-        for (host, grant, status) in [("first", first, 409), ("next", next, 200)] {
-            let done = completion(key, &grant, verdict(key, host, None));
-            let reply = client
-                .json("POST", "/api/v1/exec/complete", Some(SWARM), &done)
-                .await;
-            assert_eq!(reply.status, status);
-        }
-        server.shutdown().await.unwrap();
-    }
-
-    #[tokio::test]
     async fn swarm_build_repairs_a_verdict_after_its_outputs_are_evicted() {
         let mut fx = Fixture::new();
         fx.config.store.swarm_max_size = 5_000;
@@ -729,99 +696,6 @@ mod integration {
         assert_eq!(
             client
                 .json("POST", complete_path, Some(BLESSED), &done)
-                .await
-                .status,
-            409
-        );
-        server.shutdown().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn supersede_protects_blessed_subscriptions_and_requires_newer_generation() {
-        let fx = Fixture::new();
-        let (server, client) = fx.start().await;
-        let key = ContentHash::of(b"test");
-        let claim_path = "/api/v1/exec/claim";
-        let supersede_path = "/api/v1/exec/supersede";
-        let subscribe = |lineage| {
-            json!({"action_key":key,"host_id":"leader","task_name":"test","lease_secs":30,
-        "lineage":{"repo":"repo","lineage":lineage,"task":"test","generation":1,"protected_ref":false}})
-        };
-        let replace = |lineage, generation| json!({"repo":"repo","lineage":lineage,"generation":generation,"task":"test"});
-        assert_eq!(
-            client
-                .json("POST", claim_path, Some(BLESSED), &subscribe("trusted"))
-                .await
-                .status,
-            200
-        );
-        assert_eq!(
-            client
-                .json("POST", supersede_path, Some(SWARM), &replace("trusted", 2))
-                .await
-                .status,
-            403
-        );
-        assert_eq!(
-            client
-                .json(
-                    "POST",
-                    supersede_path,
-                    Some(SWARM),
-                    &replace("refs/heads/main", 2)
-                )
-                .await
-                .status,
-            403
-        );
-        let a = client
-            .json("POST", claim_path, Some(SWARM), &subscribe("pr-1"))
-            .await
-            .json();
-        let b = client
-            .json("POST", claim_path, Some(SWARM), &subscribe("pr-2"))
-            .await
-            .json();
-        assert_eq!(b["status"], "busy");
-        let first = client
-            .json("POST", supersede_path, Some(SWARM), &replace("pr-1", 2))
-            .await;
-        assert_eq!(
-            first.json(),
-            json!({"removed_subscriptions":1,"invalidated_attempts":0})
-        );
-        assert_eq!(
-            client
-                .json("POST", supersede_path, Some(SWARM), &replace("pr-1", 2))
-                .await
-                .status,
-            409
-        );
-        assert_eq!(
-            client
-                .json("POST", supersede_path, Some(SWARM), &replace("pr-1", 1))
-                .await
-                .status,
-            409
-        );
-        let last = client
-            .json("POST", supersede_path, Some(SWARM), &replace("pr-2", 2))
-            .await;
-        assert_eq!(
-            last.json(),
-            json!({"removed_subscriptions":1,"invalidated_attempts":1})
-        );
-        let complete = completion(key, &a, verdict(key, "leader", None));
-        assert_eq!(
-            client
-                .json("POST", "/api/v1/exec/complete", Some(SWARM), &complete)
-                .await
-                .status,
-            409
-        );
-        assert_eq!(
-            client
-                .json("POST", claim_path, Some(SWARM), &subscribe("pr-1"))
                 .await
                 .status,
             409

@@ -19,13 +19,13 @@ use std::process::Command;
 use cachette_core::action::{
     ACTION_SCHEMA_VERSION, ActionManifest, InputFileDigest, PlatformFingerprint,
 };
-use cachette_core::config::{CrossHostSharing, HostConfig, TaskConfig};
+use cachette_core::config::{CrossHostSharing, TaskConfig};
 use cachette_core::key::{ContentHash, validate_rel_path};
-use cachette_core::protocol::JobSpec;
 use globset::{GlobBuilder, GlobMatcher};
 
-use crate::error::ExecError;
+use crate::error::ActionError;
 use crate::fsutil::remove_any;
+use crate::runner::ActionSpec;
 
 /// Mode recorded for a symlink input, whose digest is the hash of its target.
 const SYMLINK_MODE: u32 = 0o120_777;
@@ -57,7 +57,7 @@ struct InputPattern {
     prefix: PathBuf,
 }
 
-fn compile_patterns(patterns: &[String]) -> Result<Vec<InputPattern>, ExecError> {
+fn compile_patterns(patterns: &[String]) -> Result<Vec<InputPattern>, ActionError> {
     patterns
         .iter()
         .map(|pattern| {
@@ -66,7 +66,7 @@ fn compile_patterns(patterns: &[String]) -> Result<Vec<InputPattern>, ExecError>
             let glob = GlobBuilder::new(&normalized)
                 .literal_separator(true)
                 .build()
-                .map_err(|e| ExecError::InvalidJob(format!("input {pattern:?}: {e}")))?;
+                .map_err(|e| ActionError::InvalidAction(format!("input {pattern:?}: {e}")))?;
             let prefix: PathBuf = normalized
                 .split('/')
                 .take_while(|c| !c.contains(['*', '?', '[', ']', '{', '}']) && *c != ".")
@@ -94,10 +94,10 @@ fn matches_any(patterns: &[InputPattern], rel: &str) -> bool {
     }
 }
 
-fn rel_str(path: &Path) -> Result<String, ExecError> {
+fn rel_str(path: &Path) -> Result<String, ActionError> {
     path.to_str()
         .map(str::to_owned)
-        .ok_or_else(|| ExecError::UnsafeInput {
+        .ok_or_else(|| ActionError::UnsafeInput {
             path: path.to_string_lossy().into_owned(),
             reason: "path is not valid UTF-8",
         })
@@ -106,7 +106,7 @@ fn rel_str(path: &Path) -> Result<String, ExecError> {
 /// Lists the regular files and symlinks of the worktree that match `patterns`, sorted.
 ///
 /// Directories named `.git` (in any case) are never entered: they are repository metadata.
-pub fn resolve_inputs(root: &Path, patterns: &[String]) -> Result<Vec<String>, ExecError> {
+pub fn resolve_inputs(root: &Path, patterns: &[String]) -> Result<Vec<String>, ActionError> {
     let compiled = compile_patterns(patterns)?;
     let mut roots: Vec<&Path> = compiled.iter().map(|p| p.prefix.as_path()).collect();
     roots.sort_unstable();
@@ -131,21 +131,21 @@ fn walk(
     rel: &Path,
     patterns: &[InputPattern],
     found: &mut Vec<String>,
-) -> Result<(), ExecError> {
+) -> Result<(), ActionError> {
     let abs = root.join(rel);
     let meta = match fs::symlink_metadata(&abs) {
         Ok(meta) => meta,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(ExecError::io(&abs)(e)),
+        Err(e) => return Err(ActionError::io(&abs)(e)),
     };
     if meta.is_dir() {
         let entries = match fs::read_dir(&abs) {
             Ok(entries) => entries,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(ExecError::io(&abs)(e)),
+            Err(e) => return Err(ActionError::io(&abs)(e)),
         };
         for entry in entries {
-            let entry = entry.map_err(ExecError::io(&abs))?;
+            let entry = entry.map_err(ActionError::io(&abs))?;
             let name = entry.file_name();
             if name.to_string_lossy().eq_ignore_ascii_case(".git") {
                 continue;
@@ -162,12 +162,12 @@ fn walk(
 }
 
 /// Checks that a symlink stays inside the tree and returns its target text.
-fn checked_link_target(root: &Path, rel: &str) -> Result<PathBuf, ExecError> {
-    let unsafe_input = |reason| ExecError::UnsafeInput {
+fn checked_link_target(root: &Path, rel: &str) -> Result<PathBuf, ActionError> {
+    let unsafe_input = |reason| ActionError::UnsafeInput {
         path: rel.to_owned(),
         reason,
     };
-    let target = fs::read_link(root.join(rel)).map_err(ExecError::io(root.join(rel)))?;
+    let target = fs::read_link(root.join(rel)).map_err(ActionError::io(root.join(rel)))?;
     if target.is_absolute() {
         return Err(unsafe_input("absolute symlink"));
     }
@@ -204,37 +204,37 @@ pub fn materialize_snapshot(
     root: &Path,
     rels: &[String],
     snap_dir: &Path,
-) -> Result<Vec<String>, ExecError> {
-    remove_any(snap_dir).map_err(ExecError::io(snap_dir))?;
-    fs::create_dir_all(snap_dir).map_err(ExecError::io(snap_dir))?;
+) -> Result<Vec<String>, ActionError> {
+    remove_any(snap_dir).map_err(ActionError::io(snap_dir))?;
+    fs::create_dir_all(snap_dir).map_err(ActionError::io(snap_dir))?;
     let mut placed = Vec::with_capacity(rels.len());
     for rel in rels {
         let (src, dst) = (root.join(rel), snap_dir.join(rel));
         if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent).map_err(ExecError::io(parent))?;
+            fs::create_dir_all(parent).map_err(ActionError::io(parent))?;
         }
         let meta = match fs::symlink_metadata(&src) {
             Ok(meta) => meta,
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(ExecError::io(&src)(e)),
+            Err(e) => return Err(ActionError::io(&src)(e)),
         };
         if meta.is_symlink() {
             let target = checked_link_target(root, rel)?;
-            symlink(&target, &dst).map_err(ExecError::io(&dst))?;
+            symlink(&target, &dst).map_err(ActionError::io(&dst))?;
         } else if meta.is_file() {
             match reflink_copy::reflink_or_copy(&src, &dst) {
                 Ok(_) => {}
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(ExecError::io(&src)(e)),
+                Err(e) => return Err(ActionError::io(&src)(e)),
             }
             let mode = normalized_mode(
                 fs::metadata(&dst)
-                    .map_err(ExecError::io(&dst))?
+                    .map_err(ActionError::io(&dst))?
                     .permissions()
                     .mode(),
             );
             fs::set_permissions(&dst, fs::Permissions::from_mode(mode))
-                .map_err(ExecError::io(&dst))?;
+                .map_err(ActionError::io(&dst))?;
         } else {
             continue;
         }
@@ -244,17 +244,17 @@ pub fn materialize_snapshot(
 }
 
 /// Hashes `rels` under `dir`; files that vanished are left out.
-pub fn digest_inputs(dir: &Path, rels: &[String]) -> Result<Vec<InputFileDigest>, ExecError> {
+pub fn digest_inputs(dir: &Path, rels: &[String]) -> Result<Vec<InputFileDigest>, ActionError> {
     let mut digests = Vec::with_capacity(rels.len());
     for rel in rels {
         let path = dir.join(rel);
         let meta = match fs::symlink_metadata(&path) {
             Ok(meta) => meta,
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(ExecError::io(&path)(e)),
+            Err(e) => return Err(ActionError::io(&path)(e)),
         };
         let (mode, blake3) = if meta.is_symlink() {
-            let target = fs::read_link(&path).map_err(ExecError::io(&path))?;
+            let target = fs::read_link(&path).map_err(ActionError::io(&path))?;
             (
                 SYMLINK_MODE,
                 blake3::hash(target.as_os_str().as_encoded_bytes())
@@ -263,10 +263,10 @@ pub fn digest_inputs(dir: &Path, rels: &[String]) -> Result<Vec<InputFileDigest>
             )
         } else if meta.is_file() {
             let mut hasher = blake3::Hasher::new();
-            let mut file = fs::File::open(&path).map_err(ExecError::io(&path))?;
+            let mut file = fs::File::open(&path).map_err(ActionError::io(&path))?;
             hasher
                 .update_reader(&mut file)
-                .map_err(ExecError::io(&path))?;
+                .map_err(ActionError::io(&path))?;
             (
                 normalized_mode(meta.permissions().mode()),
                 hasher.finalize().to_hex().to_string(),
@@ -326,10 +326,10 @@ pub fn execution_env(
         .collect()
 }
 
-/// Assembles the canonical manifest of a job from its input digests and probe outputs.
+/// Assembles the canonical manifest of an action from its input digests and probe outputs.
 pub fn build_manifest(
-    host: &HostConfig,
-    spec: &JobSpec,
+    host_id: &str,
+    spec: &ActionSpec,
     inputs: Vec<InputFileDigest>,
     probes: BTreeMap<String, String>,
 ) -> ActionManifest {
@@ -345,7 +345,7 @@ pub fn build_manifest(
         platform: PlatformFingerprint {
             os: OS.to_owned(),
             arch: ARCH.to_owned(),
-            host_id: (!shared).then(|| host.host_id.clone()),
+            host_id: (!shared).then(|| host_id.to_owned()),
             libc: shared.then(|| libc_flavour().to_owned()),
         },
         env: strict_env(task, &spec.env),
@@ -374,28 +374,28 @@ pub struct LiveInputs {
 }
 
 /// Hashes the inputs of the worktree as they are right now.
-pub fn live_inputs(host: &HostConfig, spec: &JobSpec) -> Result<LiveInputs, ExecError> {
+pub fn live_inputs(host_id: &str, spec: &ActionSpec) -> Result<LiveInputs, ActionError> {
     let files = resolve_inputs(&spec.repo_root, &spec.task.inputs)?;
     let digests = digest_inputs(&spec.repo_root, &files)?;
     Ok(LiveInputs {
-        fingerprint: fingerprint(&build_manifest(host, spec, digests, BTreeMap::new())),
+        fingerprint: fingerprint(&build_manifest(host_id, spec, digests, BTreeMap::new())),
         files,
     })
 }
 
 /// The fingerprint of the worktree as it is right now.
-pub fn live_fingerprint(host: &HostConfig, spec: &JobSpec) -> Result<ContentHash, ExecError> {
-    live_inputs(host, spec).map(|live| live.fingerprint)
+pub fn live_fingerprint(host_id: &str, spec: &ActionSpec) -> Result<ContentHash, ActionError> {
+    live_inputs(host_id, spec).map(|live| live.fingerprint)
 }
 
 fn run_probes(
     task: &TaskConfig,
     cwd: &Path,
     env: &BTreeMap<String, String>,
-) -> Result<BTreeMap<String, String>, ExecError> {
+) -> Result<BTreeMap<String, String>, ActionError> {
     let mut outputs = BTreeMap::new();
     for (name, argv) in &task.probes {
-        let probe_err = |message: String| ExecError::Probe {
+        let probe_err = |message: String| ActionError::Probe {
             name: name.clone(),
             message,
         };
@@ -442,20 +442,20 @@ pub struct PreparedAction {
     pub env: BTreeMap<String, String>,
 }
 
-/// Materialises the snapshot of a job in `snap_dir` and computes its manifest and key.
+/// Materialises the snapshot of an action in `snap_dir` and computes its manifest and key.
 pub fn prepare_snapshot(
-    host: &HostConfig,
-    spec: &JobSpec,
+    host_id: &str,
+    spec: &ActionSpec,
     snap_dir: &Path,
-) -> Result<PreparedAction, ExecError> {
+) -> Result<PreparedAction, ActionError> {
     let rels = resolve_inputs(&spec.repo_root, &spec.task.inputs)?;
     let placed = materialize_snapshot(&spec.repo_root, &rels, snap_dir)?;
     let inputs = digest_inputs(snap_dir, &placed)?;
     let cwd = join_rel(snap_dir, &normalize_rel(&spec.task.cwd));
-    fs::create_dir_all(&cwd).map_err(ExecError::io(&cwd))?;
+    fs::create_dir_all(&cwd).map_err(ActionError::io(&cwd))?;
     let env = execution_env(&spec.task, &spec.env);
     let probes = run_probes(&spec.task, &cwd, &env)?;
-    let manifest = build_manifest(host, spec, inputs, probes);
+    let manifest = build_manifest(host_id, spec, inputs, probes);
     Ok(PreparedAction {
         key: manifest.compute_key(),
         fingerprint: fingerprint(&manifest),
@@ -479,8 +479,8 @@ mod tests {
         fs::write(path, content).unwrap();
     }
 
-    fn spec(root: &Path, inputs: &[&str]) -> JobSpec {
-        JobSpec {
+    fn spec(root: &Path, inputs: &[&str]) -> ActionSpec {
+        ActionSpec {
             task_name: "t".to_owned(),
             task: TaskConfig {
                 mode: TaskMode::Check,
@@ -490,11 +490,6 @@ mod tests {
             },
             repo_root: root.to_path_buf(),
             env: BTreeMap::new(),
-            lineage: None,
-            no_cache: false,
-            watch_head: false,
-            server_url: None,
-            token_file: None,
         }
     }
 
@@ -549,7 +544,7 @@ mod tests {
         symlink("/etc/passwd", root.join("src/abs")).unwrap();
         let rels = resolve_inputs(root, &["src".to_owned()]).unwrap();
         let err = materialize_snapshot(root, &rels, &root.join("snap")).unwrap_err();
-        assert!(matches!(err, ExecError::UnsafeInput { .. }), "{err}");
+        assert!(matches!(err, ActionError::UnsafeInput { .. }), "{err}");
         fs::remove_file(root.join("src/abs")).unwrap();
         symlink("../../outside", root.join("src/up")).unwrap();
         let rels = resolve_inputs(root, &["src".to_owned()]).unwrap();
@@ -561,22 +556,22 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("wt");
         write(&root, "src/a.txt", "A");
-        let host = HostConfig::default_detected();
+        let host = "runner-1";
         let mut job = spec(&root, &["src"]);
         job.task.env = vec!["MODE".to_owned()];
         job.env = BTreeMap::from([
             ("MODE".to_owned(), "x".to_owned()),
             ("LEAK".to_owned(), "y".to_owned()),
         ]);
-        let first = prepare_snapshot(&host, &job, &dir.path().join("s1")).unwrap();
+        let first = prepare_snapshot(host, &job, &dir.path().join("s1")).unwrap();
         assert_eq!(first.env.keys().collect::<Vec<_>>(), ["MODE"]);
-        let again = prepare_snapshot(&host, &job, &dir.path().join("s2")).unwrap();
+        let again = prepare_snapshot(host, &job, &dir.path().join("s2")).unwrap();
         assert_eq!(first.key, again.key);
-        assert_eq!(first.fingerprint, live_fingerprint(&host, &job).unwrap());
+        assert_eq!(first.fingerprint, live_fingerprint(host, &job).unwrap());
         job.env.insert("MODE".to_owned(), "z".to_owned());
         assert_ne!(
             first.key,
-            prepare_snapshot(&host, &job, &dir.path().join("s3"))
+            prepare_snapshot(host, &job, &dir.path().join("s3"))
                 .unwrap()
                 .key
         );
@@ -584,14 +579,11 @@ mod tests {
         write(&root, "src/a.txt", "B");
         assert_ne!(
             first.key,
-            prepare_snapshot(&host, &job, &dir.path().join("s4"))
+            prepare_snapshot(host, &job, &dir.path().join("s4"))
                 .unwrap()
                 .key
         );
-        assert_eq!(
-            first.manifest.platform.host_id.as_deref(),
-            Some(host.host_id.as_str())
-        );
+        assert_eq!(first.manifest.platform.host_id.as_deref(), Some(host));
     }
 
     #[test]
@@ -599,7 +591,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("wt");
         write(&root, "src/a.txt", "A");
-        let host = HostConfig::default_detected();
+        let host = "runner-1";
         let mut job = spec(&root, &["src"]);
         job.task.env = vec!["RUSTFLAGS".to_owned()];
         job.task.passthrough_env = vec!["HOME".to_owned(), "CARGO_HOME".to_owned()];
@@ -609,7 +601,7 @@ mod tests {
             ("CARGO_HOME".to_owned(), "/Users/alice/.cargo".to_owned()),
             ("UNDECLARED".to_owned(), "ignored".to_owned()),
         ]);
-        let alice = prepare_snapshot(&host, &job, &dir.path().join("s1")).unwrap();
+        let alice = prepare_snapshot(host, &job, &dir.path().join("s1")).unwrap();
         assert_eq!(
             alice.env.keys().collect::<Vec<_>>(),
             ["CARGO_HOME", "HOME", "RUSTFLAGS"]
@@ -619,7 +611,7 @@ mod tests {
         job.env.insert("HOME".to_owned(), "/home/runner".to_owned());
         job.env
             .insert("CARGO_HOME".to_owned(), "/home/runner/.cargo".to_owned());
-        let ci = prepare_snapshot(&host, &job, &dir.path().join("s2")).unwrap();
+        let ci = prepare_snapshot(host, &job, &dir.path().join("s2")).unwrap();
         assert_eq!(alice.key, ci.key);
         assert_eq!(alice.fingerprint, ci.fingerprint);
         assert_eq!(ci.env["HOME"], "/home/runner");

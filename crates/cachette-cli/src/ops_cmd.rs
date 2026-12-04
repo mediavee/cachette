@@ -1,6 +1,5 @@
-//! Day-to-day operations: `supersede`, `status`, `diagnose`, `purge-author`, `oidc-login`.
+//! Day-to-day operations: `diagnose`, `purge-author`, `oidc-login`.
 
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::time::Duration;
@@ -9,217 +8,17 @@ use anyhow::{Context, Result, bail};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytesize::ByteSize;
+use cachette_action::{CacheLayout, LocalCache};
 use cachette_core::action::ManifestDiff;
 use cachette_core::auth::AuthorId;
 use cachette_core::protocol::{
-    AdminPurgeRequest, AdminPurgeResponse, FlakeEvent, JobState, JobSummary, LineageSpec,
-    OidcExchangeRequest, OidcExchangeResponse, SupersedeApiRequest,
+    AdminPurgeRequest, AdminPurgeResponse, FlakeEvent, OidcExchangeRequest, OidcExchangeResponse,
 };
-use cachette_exec::job::JobRecord;
-use cachette_exec::remote::RemoteClient;
-use cachette_exec::{Client, DaemonStatus, ExecError, LocalCache, StateLayout};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::cli::{DiagnoseArgs, OidcLoginArgs, PurgeAuthorArgs, StatusArgs, SupersedeArgs};
-use crate::common::{http_agent, join_url, load_host, out, out_json};
-
-const FLAKES_SHOWN: usize = 10;
-const FINISHED_SHOWN: usize = 5;
-
-pub(crate) fn supersede(args: &SupersedeArgs) -> Result<()> {
-    let mut host = load_host(&args.state)?;
-    host.apply_server(&args.server, None)?;
-    let lineage = LineageSpec {
-        repo: args.repo.clone(),
-        lineage: args.lineage.clone(),
-        task: args.task.clone().unwrap_or_default(),
-        generation: args.generation,
-        protected_ref: false,
-    };
-
-    // No daemon means nothing runs here: that is an answer, not an error.
-    match Client::new(host.state_dir()).supersede(lineage) {
-        Ok(outcome) => out(&format!(
-            "local: {} job(s) cancelled, {} subscription(s) removed{}",
-            outcome.cancelled_jobs.len(),
-            outcome.removed_subscriptions,
-            if outcome.stale {
-                " (stale generation, nothing changed)"
-            } else {
-                ""
-            }
-        ))?,
-        Err(ExecError::DaemonUnavailable(_)) => out("local: no daemon is running")?,
-        Err(error) => return Err(error.into()),
-    }
-
-    match RemoteClient::from_host(&host.config) {
-        Some(remote) => {
-            let accepted = remote.supersede(&SupersedeApiRequest {
-                repo: args.repo.clone(),
-                lineage: args.lineage.clone(),
-                generation: args.generation,
-                task: args.task.clone(),
-            });
-            out(if accepted {
-                "server: accepted"
-            } else {
-                "server: unreachable or refused (the local result stands)"
-            })?;
-        }
-        None => out("server: none configured")?,
-    }
-    Ok(())
-}
-
-#[derive(Debug, Serialize)]
-struct SlotUsage {
-    capacity: u32,
-    used: u32,
-}
-
-#[derive(Debug, Serialize)]
-struct StatusReport {
-    daemon: Option<DaemonInfo>,
-    active: Vec<JobSummary>,
-    finished: Vec<JobSummary>,
-    slots: BTreeMap<String, SlotUsage>,
-    flakes: Vec<FlakeEvent>,
-}
-
-#[derive(Debug, Serialize)]
-struct DaemonInfo {
-    version: String,
-    protocol_version: u32,
-}
-
-/// The cores each pool hands to running jobs, read from the records the daemon wrote.
-fn slot_usage(
-    layout: &StateLayout,
-    capacity: &BTreeMap<String, u32>,
-    running: &[&JobSummary],
-) -> BTreeMap<String, SlotUsage> {
-    let mut slots: BTreeMap<String, SlotUsage> = capacity
-        .iter()
-        .map(|(pool, capacity)| {
-            (
-                pool.clone(),
-                SlotUsage {
-                    capacity: *capacity,
-                    used: 0,
-                },
-            )
-        })
-        .collect();
-    for job in running {
-        let record = fs::read(layout.job(job.job_id).record)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<JobRecord>(&bytes).ok());
-        if let Some(record) = record
-            && let Some(slot) = slots.get_mut(&record.spec.task.slot)
-        {
-            slot.used = slot.used.saturating_add(record.spec.task.weight_cores);
-        }
-    }
-    slots
-}
-
-pub(crate) fn status(args: &StatusArgs) -> Result<()> {
-    let host = load_host(&args.state)?;
-    let layout = StateLayout::new(host.state_dir());
-    let daemon = match Client::new(host.state_dir()).daemon_status() {
-        Ok(status) => Some(status),
-        Err(ExecError::DaemonUnavailable(_)) => None,
-        Err(error) => return Err(error.into()),
-    };
-    let (info, jobs) = daemon.map_or(
-        (None, Vec::new()),
-        |DaemonStatus {
-             version,
-             protocol_version,
-             jobs,
-         }| {
-            (
-                Some(DaemonInfo {
-                    version,
-                    protocol_version,
-                }),
-                jobs,
-            )
-        },
-    );
-    let (finished, active): (Vec<_>, Vec<_>) =
-        jobs.into_iter().partition(|job| job.state.is_terminal());
-    let running: Vec<&JobSummary> = active
-        .iter()
-        .filter(|job| job.state == JobState::Running)
-        .collect();
-    let slots = slot_usage(&layout, &host.config.slots, &running);
-    let flakes = if host.state_dir().is_dir() {
-        let cache = LocalCache::open(&layout, host.config.local_cache_max_bytes)?;
-        let mut flakes = cache.flakes()?;
-        flakes.drain(..flakes.len().saturating_sub(FLAKES_SHOWN));
-        flakes
-    } else {
-        Vec::new()
-    };
-    let skip = finished.len().saturating_sub(FINISHED_SHOWN);
-    let finished = finished.into_iter().skip(skip).collect();
-    let report = StatusReport {
-        daemon: info,
-        active,
-        finished,
-        slots,
-        flakes,
-    };
-    if args.json {
-        return out_json(&report);
-    }
-    print_status(&report)
-}
-
-fn print_status(report: &StatusReport) -> Result<()> {
-    match &report.daemon {
-        Some(daemon) => out(&format!("daemon: running (cachette {})", daemon.version))?,
-        None => out("daemon: not running (it starts on the next `cachette exec`)")?,
-    }
-    for (pool, usage) in &report.slots {
-        out(&format!(
-            "slot {pool}: {}/{} cores in use",
-            usage.used, usage.capacity
-        ))?;
-    }
-    if report.active.is_empty() {
-        out("active jobs: none")?;
-    }
-    for job in &report.active {
-        let position = job
-            .queue_pos
-            .map_or_else(String::new, |pos| format!(" (queue position {pos})"));
-        out(&format!(
-            "{:?} {} for {}ms{position}",
-            job.state, job.job_id, job.elapsed_ms
-        ))?;
-    }
-    for job in &report.finished {
-        out(&format!(
-            "{:?} {} exit {}{}",
-            job.state,
-            job.job_id,
-            job.exit_code
-                .map_or_else(|| "-".to_owned(), |code| code.to_string()),
-            if job.cache_hit { " (cache hit)" } else { "" }
-        ))?;
-    }
-    for flake in &report.flakes {
-        out(&format!(
-            "flake: task {} on {} (exit {} then {})",
-            flake.task_name, flake.host_id, flake.first_exit_code, flake.second_exit_code
-        ))?;
-    }
-    Ok(())
-}
+use crate::cli::{DiagnoseArgs, OidcLoginArgs, PurgeAuthorArgs};
+use crate::common::{http_agent, join_url, out, out_json, resolve_cache};
 
 #[derive(Debug, Serialize)]
 struct TaskDiagnosis {
@@ -253,9 +52,9 @@ fn describe(diff: &ManifestDiff) -> String {
     }
 }
 
-/// The tasks that have a history on this host.
-fn known_tasks(layout: &StateLayout) -> Vec<String> {
-    let mut tasks: Vec<String> = fs::read_dir(layout.root().join("recent"))
+/// The tasks that have a history in this cache directory.
+fn known_tasks(layout: &CacheLayout) -> Vec<String> {
+    let mut tasks: Vec<String> = fs::read_dir(layout.recent_dir())
         .into_iter()
         .flatten()
         .flatten()
@@ -274,19 +73,19 @@ fn known_tasks(layout: &StateLayout) -> Vec<String> {
 }
 
 pub(crate) fn diagnose(args: &DiagnoseArgs) -> Result<()> {
-    let host = load_host(&args.state)?;
-    let layout = StateLayout::new(host.state_dir());
+    let (cache_dir, max_bytes) = resolve_cache(&args.cache)?;
+    let layout = CacheLayout::new(&cache_dir);
     let tasks = match &args.task {
         Some(task) => vec![task.clone()],
         None => known_tasks(&layout),
     };
-    if !host.state_dir().is_dir() {
+    if !cache_dir.is_dir() {
         bail!(
-            "no state at {}: nothing ran here yet",
-            host.state_dir().display()
+            "no local cache at {}: nothing ran here yet",
+            cache_dir.display()
         );
     }
-    let cache = LocalCache::open(&layout, host.config.local_cache_max_bytes)?;
+    let cache = LocalCache::open(&layout, max_bytes)?;
     let flakes = cache.flakes()?;
     let mut report = Vec::new();
     for task in tasks {
@@ -304,7 +103,7 @@ pub(crate) fn diagnose(args: &DiagnoseArgs) -> Result<()> {
         return out_json(&report);
     }
     if report.is_empty() {
-        return out("no task has run on this host yet");
+        return out("no task has run in this cache yet");
     }
     for entry in &report {
         match &entry.diffs {

@@ -130,8 +130,8 @@ jobs:
           [ -n "$addr" ] || { cat "$dir/stderr"; kill "$pid"; exit 1; }
           curl -fsS --retry 10 --retry-delay 1 --retry-connrefused "$addr/healthz"
           echo
-          # Verify local exec path too.
-          "$bin" exec --state-dir "$dir/state" -- true
+          # Verify local CLI audit path too.
+          "$bin" doctor --cache-dir "$dir/cache" --server "$addr"
           # SIGTERM must end in a clean exit: the systemd unit restarts on failure only.
           kill -TERM "$pid"
           wait "$pid"

@@ -179,7 +179,9 @@ pub struct FlakeRecord {
 impl Db {
     pub(crate) fn open(path: &Path, durability: Durability) -> Result<Self, StoreError> {
         let mut conn = Connection::open(path)?;
-        conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;")?;
+        conn.execute_batch(
+            "PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA temp_store = MEMORY;",
+        )?;
         let synchronous = match durability {
             Durability::Durable => "FULL",
             Durability::Fast => "NORMAL",

@@ -15,9 +15,9 @@ use cachette_core::key::{ContentHash, validate_output_roots};
 use tar::{Archive, Builder, EntryType, Header};
 use uuid::Uuid;
 
-use crate::error::ExecError;
+use crate::error::ActionError;
 use crate::fsutil::{FileLock, remove_any};
-use crate::layout::StateLayout;
+use crate::layout::CacheLayout;
 use crate::snapshot::normalize_rel;
 
 const ZSTD_LEVEL: i32 = 3;
@@ -50,10 +50,10 @@ pub struct WorktreeLock {
 
 impl WorktreeLock {
     /// Waits for the lock of `repo_root`.
-    pub fn acquire(layout: &StateLayout, repo_root: &Path) -> Result<Self, ExecError> {
+    pub fn acquire(layout: &CacheLayout, repo_root: &Path) -> Result<Self, ActionError> {
         let path = layout.worktree_lock(repo_root);
         if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir).map_err(ExecError::io(dir))?;
+            fs::create_dir_all(dir).map_err(ActionError::io(dir))?;
         }
         Ok(Self {
             _lock: FileLock::acquire(&path)?,
@@ -61,15 +61,15 @@ impl WorktreeLock {
     }
 }
 
-fn unusable(path: &str, reason: &'static str) -> ExecError {
-    ExecError::UnusableOutput {
+fn unusable(path: &str, reason: &'static str) -> ActionError {
+    ActionError::UnusableOutput {
         path: path.to_owned(),
         reason,
     }
 }
 
-fn unsafe_entry(entry: &str, reason: &'static str) -> ExecError {
-    ExecError::UnsafeArchive {
+fn unsafe_entry(entry: &str, reason: &'static str) -> ActionError {
+    ActionError::UnsafeArchive {
         entry: entry.to_owned(),
         reason,
     }
@@ -126,11 +126,11 @@ pub fn archive_outputs(
     base: &Path,
     outputs: &[String],
     dest: &Path,
-) -> Result<ContentHash, ExecError> {
+) -> Result<ContentHash, ActionError> {
     validate_output_roots(outputs, &[])?;
-    let file = File::create(dest).map_err(ExecError::io(dest))?;
+    let file = File::create(dest).map_err(ActionError::io(dest))?;
     let encoder =
-        zstd::Encoder::new(BufWriter::new(file), ZSTD_LEVEL).map_err(ExecError::io(dest))?;
+        zstd::Encoder::new(BufWriter::new(file), ZSTD_LEVEL).map_err(ActionError::io(dest))?;
     let mut builder = Builder::new(encoder);
     builder.mode(tar::HeaderMode::Deterministic);
     let mut roots: Vec<String> = outputs.iter().map(|o| normalize_rel(o)).collect();
@@ -143,13 +143,13 @@ pub fn archive_outputs(
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 return Err(unusable(root, "the task did not produce it"));
             }
-            Err(e) => return Err(ExecError::io(&abs)(e)),
+            Err(e) => return Err(ActionError::io(&abs)(e)),
         }
         append_tree(&mut builder, base, root, 0, dest)?;
     }
-    let encoder = builder.into_inner().map_err(ExecError::io(dest))?;
-    let mut writer = encoder.finish().map_err(ExecError::io(dest))?;
-    io::Write::flush(&mut writer).map_err(ExecError::io(dest))?;
+    let encoder = builder.into_inner().map_err(ActionError::io(dest))?;
+    let mut writer = encoder.finish().map_err(ActionError::io(dest))?;
+    io::Write::flush(&mut writer).map_err(ActionError::io(dest))?;
     drop(writer);
     hash_file(dest)
 }
@@ -170,12 +170,12 @@ fn append_tree(
     rel: &str,
     depth: usize,
     dest: &Path,
-) -> Result<(), ExecError> {
+) -> Result<(), ActionError> {
     let abs = base.join(rel);
-    let meta = fs::symlink_metadata(&abs).map_err(ExecError::io(&abs))?;
-    let io_err = ExecError::io(dest);
+    let meta = fs::symlink_metadata(&abs).map_err(ActionError::io(&abs))?;
+    let io_err = ActionError::io(dest);
     if meta.is_symlink() {
-        let target = fs::read_link(&abs).map_err(ExecError::io(&abs))?;
+        let target = fs::read_link(&abs).map_err(ActionError::io(&abs))?;
         link_stays_inside(&target, depth.saturating_sub(1))
             .map_err(|reason| unusable(rel, reason))?;
         let mut h = header(EntryType::Symlink, 0o777);
@@ -188,8 +188,8 @@ fn append_tree(
             .append_data(&mut h, rel, io::empty())
             .map_err(io_err)?;
         let mut names: Vec<String> = Vec::new();
-        for entry in fs::read_dir(&abs).map_err(ExecError::io(&abs))? {
-            let name = entry.map_err(ExecError::io(&abs))?.file_name();
+        for entry in fs::read_dir(&abs).map_err(ActionError::io(&abs))? {
+            let name = entry.map_err(ActionError::io(&abs))?.file_name();
             names.push(
                 name.into_string()
                     .map_err(|_| unusable(rel, "file name is not valid UTF-8"))?,
@@ -202,7 +202,7 @@ fn append_tree(
     } else if meta.is_file() {
         let mut h = header(EntryType::Regular, file_mode(meta.permissions().mode()));
         h.set_size(meta.len());
-        let file = File::open(&abs).map_err(ExecError::io(&abs))?;
+        let file = File::open(&abs).map_err(ActionError::io(&abs))?;
         builder.append_data(&mut h, rel, file).map_err(io_err)?;
     } else {
         return Err(unusable(rel, "contains a special file"));
@@ -211,12 +211,12 @@ fn append_tree(
 }
 
 /// Hash of a file's bytes.
-pub fn hash_file(path: &Path) -> Result<ContentHash, ExecError> {
+pub fn hash_file(path: &Path) -> Result<ContentHash, ActionError> {
     let mut hasher = blake3::Hasher::new();
-    let mut file = File::open(path).map_err(ExecError::io(path))?;
+    let mut file = File::open(path).map_err(ActionError::io(path))?;
     hasher
         .update_reader(&mut file)
-        .map_err(ExecError::io(path))?;
+        .map_err(ActionError::io(path))?;
     Ok(ContentHash::from_bytes(*hasher.finalize().as_bytes()))
 }
 
@@ -238,7 +238,7 @@ pub fn restore_outputs(
     archive: &Path,
     repo_root: &Path,
     outputs: &[String],
-) -> Result<(), ExecError> {
+) -> Result<(), ActionError> {
     restore_outputs_with(lock, archive, repo_root, outputs, RestoreLimits::default())
 }
 
@@ -249,7 +249,7 @@ pub fn restore_outputs_with(
     repo_root: &Path,
     outputs: &[String],
     limits: RestoreLimits,
-) -> Result<(), ExecError> {
+) -> Result<(), ActionError> {
     validate_output_roots(outputs, &[])?;
     let mut stagings = Vec::new();
     let mut created_dirs = Vec::new();
@@ -300,7 +300,7 @@ fn ensure_real_dirs(
     repo_root: &Path,
     dir: &Path,
     created: &mut Vec<PathBuf>,
-) -> Result<(), ExecError> {
+) -> Result<(), ActionError> {
     let relative = dir.strip_prefix(repo_root).unwrap_or(Path::new(""));
     let mut current = repo_root.to_path_buf();
     for component in relative.components() {
@@ -314,17 +314,17 @@ fn ensure_real_dirs(
                 ));
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                fs::create_dir(&current).map_err(ExecError::io(&current))?;
+                fs::create_dir(&current).map_err(ActionError::io(&current))?;
                 created.push(current.clone());
             }
-            Err(e) => return Err(ExecError::io(&current)(e)),
+            Err(e) => return Err(ActionError::io(&current)(e)),
         }
     }
     Ok(())
 }
 
 /// Moves every old root aside and every staged root into its place, or none of them.
-fn swap_all(stagings: &[Staging]) -> Result<(), ExecError> {
+fn swap_all(stagings: &[Staging]) -> Result<(), ActionError> {
     let mut swapped: Vec<(&Staging, Option<PathBuf>)> = Vec::new();
     for staging in stagings {
         match swap_into_place(staging) {
@@ -348,20 +348,20 @@ fn swap_all(stagings: &[Staging]) -> Result<(), ExecError> {
 }
 
 /// Renames the staged root over its final path and returns where the old one was moved to.
-fn swap_into_place(staging: &Staging) -> Result<Option<PathBuf>, ExecError> {
+fn swap_into_place(staging: &Staging) -> Result<Option<PathBuf>, ActionError> {
     let parent = staging.final_path.parent().unwrap_or(Path::new("."));
     let name = staging.root_components.last().map_or("out", String::as_str);
     let old = parent.join(format!(".{name}.cachette-old-{}", Uuid::now_v7().simple()));
     let had_old = match fs::rename(&staging.final_path, &old) {
         Ok(()) => true,
         Err(e) if e.kind() == io::ErrorKind::NotFound => false,
-        Err(e) => return Err(ExecError::io(&staging.final_path)(e)),
+        Err(e) => return Err(ActionError::io(&staging.final_path)(e)),
     };
     if let Err(e) = fs::rename(&staging.temp, &staging.final_path) {
         if had_old {
             let _ = fs::rename(&old, &staging.final_path);
         }
-        return Err(ExecError::io(&staging.final_path)(e));
+        return Err(ActionError::io(&staging.final_path)(e));
     }
     Ok(had_old.then_some(old))
 }
@@ -376,14 +376,14 @@ pub fn ensure_outputs_disjoint_from_inputs(
     repo_root: &Path,
     outputs: &[String],
     inputs: &[String],
-) -> Result<(), ExecError> {
+) -> Result<(), ActionError> {
     let mut roots: Vec<((u64, u64), &str)> = Vec::new();
     for output in outputs {
         let abs = repo_root.join(components_of(output).join("/"));
         match fs::symlink_metadata(&abs) {
             Ok(meta) => roots.push(((meta.dev(), meta.ino()), output)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(ExecError::io(&abs)(e)),
+            Err(e) => return Err(ActionError::io(&abs)(e)),
         }
     }
     if roots.is_empty() {
@@ -422,19 +422,19 @@ fn extract_archive(
     archive: &Path,
     stagings: &mut [Staging],
     limits: RestoreLimits,
-) -> Result<(), ExecError> {
-    let file = File::open(archive).map_err(ExecError::io(archive))?;
-    let decoder = zstd::Decoder::new(BufReader::new(file)).map_err(ExecError::io(archive))?;
+) -> Result<(), ActionError> {
+    let file = File::open(archive).map_err(ActionError::io(archive))?;
+    let decoder = zstd::Decoder::new(BufReader::new(file)).map_err(ActionError::io(archive))?;
     let mut tar = Archive::new(decoder);
     let mut symlinks: HashSet<Vec<String>> = HashSet::new();
     let mut extracted: u64 = 0;
-    for entry in tar.entries().map_err(ExecError::io(archive))? {
-        let mut entry = entry.map_err(ExecError::io(archive))?;
+    for entry in tar.entries().map_err(ActionError::io(archive))? {
+        let mut entry = entry.map_err(ActionError::io(archive))?;
         let kind = entry.header().entry_type();
         if matches!(kind, EntryType::XGlobalHeader | EntryType::XHeader) {
             continue;
         }
-        let raw = entry.path().map_err(ExecError::io(archive))?.into_owned();
+        let raw = entry.path().map_err(ActionError::io(archive))?.into_owned();
         let shown = raw.to_string_lossy().into_owned();
         let components = entry_components(&raw, &shown)?;
         let (index, rest) = locate_root(stagings, &components)
@@ -451,9 +451,9 @@ fn extract_archive(
             .fold(stagings[index].temp.clone(), |p, c| p.join(c));
         match kind {
             EntryType::Directory => {
-                fs::create_dir_all(&target).map_err(ExecError::io(&target))?;
+                fs::create_dir_all(&target).map_err(ActionError::io(&target))?;
                 fs::set_permissions(&target, fs::Permissions::from_mode(0o755))
-                    .map_err(ExecError::io(&target))?;
+                    .map_err(ActionError::io(&target))?;
             }
             EntryType::Regular | EntryType::Continuous => {
                 // The header size is what the decoder will hand out: the archive's own
@@ -466,7 +466,7 @@ fn extract_archive(
                     ));
                 }
                 // An empty `rest` is a root that is a single file: it goes to the staging path.
-                let mode = file_mode(entry.header().mode().map_err(ExecError::io(archive))?);
+                let mode = file_mode(entry.header().mode().map_err(ActionError::io(archive))?);
                 write_file(&target, mode, &mut entry, &shown)?;
             }
             EntryType::Symlink => {
@@ -475,19 +475,19 @@ fn extract_archive(
                 }
                 let link = entry
                     .link_name()
-                    .map_err(ExecError::io(archive))?
+                    .map_err(ActionError::io(archive))?
                     .ok_or_else(|| unsafe_entry(&shown, "symlink without a target"))?
                     .into_owned();
                 link_stays_inside(&link, rest.len().saturating_sub(1))
                     .map_err(|reason| unsafe_entry(&shown, reason))?;
                 if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent).map_err(ExecError::io(parent))?;
+                    fs::create_dir_all(parent).map_err(ActionError::io(parent))?;
                 }
                 symlink(&link, &target).map_err(|e| {
                     if e.kind() == io::ErrorKind::AlreadyExists {
                         unsafe_entry(&shown, "duplicate entry")
                     } else {
-                        ExecError::io(&target)(e)
+                        ActionError::io(&target)(e)
                     }
                 })?;
                 symlinks.insert(components);
@@ -503,9 +503,9 @@ fn write_file(
     mode: u32,
     source: &mut impl Read,
     shown: &str,
-) -> Result<(), ExecError> {
+) -> Result<(), ActionError> {
     if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent).map_err(ExecError::io(parent))?;
+        fs::create_dir_all(parent).map_err(ActionError::io(parent))?;
     }
     let mut file = fs::OpenOptions::new()
         .write(true)
@@ -516,16 +516,17 @@ fn write_file(
             if e.kind() == io::ErrorKind::AlreadyExists {
                 unsafe_entry(shown, "duplicate entry")
             } else {
-                ExecError::io(target)(e)
+                ActionError::io(target)(e)
             }
         })?;
-    io::copy(source, &mut file).map_err(ExecError::io(target))?;
+    io::copy(source, &mut file).map_err(ActionError::io(target))?;
     // The process umask may have narrowed `mode`; the archive is authoritative.
-    fs::set_permissions(target, fs::Permissions::from_mode(mode)).map_err(ExecError::io(target))?;
+    fs::set_permissions(target, fs::Permissions::from_mode(mode))
+        .map_err(ActionError::io(target))?;
     Ok(())
 }
 
-fn entry_components(raw: &Path, shown: &str) -> Result<Vec<String>, ExecError> {
+fn entry_components(raw: &Path, shown: &str) -> Result<Vec<String>, ActionError> {
     let mut components = Vec::new();
     for component in raw.components() {
         match component {
@@ -567,8 +568,8 @@ mod tests {
 
     type RawEntry<'a> = (&'a str, EntryType, &'a str, &'a str);
 
-    fn layout(dir: &Path) -> StateLayout {
-        StateLayout::new(dir.join("state"))
+    fn layout(dir: &Path) -> CacheLayout {
+        CacheLayout::new(dir.join("state"))
     }
 
     fn make_tree(base: &Path) {
@@ -751,14 +752,14 @@ mod tests {
             &dir.path().join("o.tar.zst"),
         )
         .unwrap_err();
-        assert!(matches!(err, ExecError::UnusableOutput { .. }), "{err}");
+        assert!(matches!(err, ActionError::UnusableOutput { .. }), "{err}");
         let err = archive_outputs(
             dir.path(),
             &["nope".to_owned()],
             &dir.path().join("o.tar.zst"),
         )
         .unwrap_err();
-        assert!(matches!(err, ExecError::UnusableOutput { .. }), "{err}");
+        assert!(matches!(err, ActionError::UnusableOutput { .. }), "{err}");
     }
 
     #[test]
@@ -854,7 +855,7 @@ mod tests {
         };
         let err = restore_outputs_with(&lock, &archive, &wt, &outputs, tight).unwrap_err();
         assert!(
-            matches!(&err, ExecError::UnsafeArchive { reason, .. } if reason.contains("more than the allowed size")),
+            matches!(&err, ActionError::UnsafeArchive { reason, .. } if reason.contains("more than the allowed size")),
             "{err}"
         );
         assert_eq!(
@@ -959,7 +960,7 @@ mod tests {
         ensure_outputs_disjoint_from_inputs(&lock, &wt, &clean, &inputs).unwrap();
         let aliased = vec!["alias.txt".to_owned()];
         let err = ensure_outputs_disjoint_from_inputs(&lock, &wt, &aliased, &inputs).unwrap_err();
-        assert!(matches!(err, ExecError::UnusableOutput { .. }), "{err}");
+        assert!(matches!(err, ActionError::UnusableOutput { .. }), "{err}");
     }
 
     /// `Src` and `src` are one directory on APFS, which the lexical check on the configuration

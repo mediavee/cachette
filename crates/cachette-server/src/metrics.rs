@@ -35,7 +35,6 @@ pub(crate) struct Metrics {
     pub(crate) turbo_hits: Counter,
     pub(crate) turbo_misses: Counter,
     pub(crate) claims: Counter,
-    pub(crate) supersedes: Counter,
     pub(crate) flakes: Counter,
 }
 
@@ -104,7 +103,6 @@ impl Metrics {
             turbo_hits: counter("cachette_turbo_hits_total"),
             turbo_misses: counter("cachette_turbo_misses_total"),
             claims: counter("cachette_claims_total"),
-            supersedes: counter("cachette_supersedes_total"),
             flakes: counter("cachette_flakes_total"),
         }
     }

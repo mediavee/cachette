@@ -286,14 +286,34 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7354288c522e7e980fafd2075d63d1285794c3a6a16cdd492f189ea406e5f18b"
 
 [[package]]
+name = "cachette-action"
+version = "2.0.0-alpha.1"
+dependencies = [
+ "blake3",
+ "cachette-core",
+ "globset",
+ "reflink-copy",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tar",
+ "tempfile",
+ "thiserror",
+ "tracing",
+ "ureq",
+ "uuid",
+ "zstd",
+]
+
+[[package]]
 name = "cachette-cli"
 version = "2.0.0-alpha.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
  "bytesize",
+ "cachette-action",
  "cachette-core",
- "cachette-exec",
  "cachette-server",
  "cachette-store",
  "clap",
@@ -307,7 +327,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "ureq",
- "uuid",
 ]
 
 [[package]]
@@ -323,28 +342,6 @@ dependencies = [
  "tempfile",
  "thiserror",
  "toml",
- "uuid",
-]
-
-[[package]]
-name = "cachette-exec"
-version = "2.0.0-alpha.1"
-dependencies = [
- "blake3",
- "cachette-core",
- "globset",
- "reflink-copy",
- "rustix",
- "serde",
- "serde_json",
- "tar",
- "tempfile",
- "thiserror",
- "toml",
- "tracing",
- "ureq",
- "uuid",
- "zstd",
 ]
 
 [[package]]

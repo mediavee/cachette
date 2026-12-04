@@ -1,13 +1,10 @@
-//! End-to-end tests of the real `cachette` binary: a real server on port 0, real daemons and
-//! guardians, a temporary `HOME`, no fixed port, nothing outside the temporary directory.
+//! End-to-end tests of the real `cachette` binary: a real server on port 0, synchronous
+//! `cachette run`, temporary `HOME` and cache directories, zero background daemons.
 
-// `cfg(test)` so that clippy's `allow-unwrap-in-tests` covers the helpers.
 #[cfg(test)]
 mod e2e {
-    use std::cell::RefCell;
     use std::fs;
     use std::io::{BufRead, BufReader};
-    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, ExitStatus, Output, Stdio};
     use std::sync::mpsc;
@@ -15,7 +12,6 @@ mod e2e {
     use std::time::Duration;
 
     use cachette_core::config::RepoConfig;
-    use cachette_exec::Client;
     use serde_json::Value;
     use tempfile::TempDir;
 
@@ -24,25 +20,15 @@ mod e2e {
     const TOKEN: &str = "ci-secret-0123456789abcdef";
     const ADMIN: &str = "admin-secret-0123456789abcdef";
 
-    /// A temporary `HOME` with the state directories and worktrees of one test.
     struct Sandbox {
         dir: TempDir,
-        states: RefCell<Vec<PathBuf>>,
     }
 
     impl Sandbox {
         fn new() -> Self {
-            // A short root: the daemon socket path must fit the 104 bytes macOS allows, and the
-            // default temporary directory of some machines is already longer than that.
-            let dir = tempfile::Builder::new()
-                .prefix("cch")
-                .tempdir_in("/tmp")
-                .unwrap();
+            let dir = tempfile::tempdir().unwrap();
             fs::create_dir(dir.path().join("home")).unwrap();
-            Self {
-                dir,
-                states: RefCell::new(Vec::new()),
-            }
+            Self { dir }
         }
 
         fn path(&self, name: &str) -> PathBuf {
@@ -60,34 +46,20 @@ mod e2e {
             root
         }
 
-        /// `cachette` with a clean environment, working in `cwd` with the state directory `state`.
-        fn command(&self, state: &str, cwd: &Path) -> Command {
-            let state_dir = self.path(state);
-            if !self.states.borrow().contains(&state_dir) {
-                self.states.borrow_mut().push(state_dir.clone());
-            }
+        fn command(&self, cache: &str, cwd: &Path) -> Command {
             let mut command = Command::new(BIN);
             command
                 .env_clear()
                 .env("PATH", std::env::var_os("PATH").unwrap_or_default())
                 .env("HOME", self.path("home"))
-                .env("CACHETTE_STATE_DIR", state_dir)
+                .env("CACHETTE_CACHE_DIR", self.path(cache))
                 .current_dir(cwd)
                 .stdin(Stdio::null());
             command
         }
 
-        fn run(&self, state: &str, cwd: &Path, args: &[&str]) -> Output {
-            self.command(state, cwd).args(args).output().unwrap()
-        }
-    }
-
-    impl Drop for Sandbox {
-        fn drop(&mut self) {
-            // Daemons outlive their client by design: stop the ones this test started.
-            for state in self.states.borrow().iter() {
-                let _ = Client::new(state).shutdown_daemon();
-            }
+        fn run(&self, cache: &str, cwd: &Path, args: &[&str]) -> Output {
+            self.command(cache, cwd).args(args).output().unwrap()
         }
     }
 
@@ -99,7 +71,6 @@ mod e2e {
         output.status.code().unwrap_or(-1)
     }
 
-    /// A `cachette serve` process, killed on drop.
     struct Server {
         child: Child,
         url: String,
@@ -109,15 +80,15 @@ mod e2e {
         fn start(sandbox: &Sandbox) -> Self {
             let tokens = sandbox.path("tokens.toml");
             fs::write(
-            &tokens,
-            format!(
-                "[[tokens]]\nname = \"ci\"\ntenant = \"acme\"\nauthor = \"ci\"\nrole = \"blessed\"\nsecret = \"{TOKEN}\"\n\
-                 [[tokens]]\nname = \"root\"\ntenant = \"acme\"\nauthor = \"root\"\nrole = \"admin\"\nsecret = \"{ADMIN}\"\n"
-            ),
-        )
-        .unwrap();
+                &tokens,
+                format!(
+                    "[[tokens]]\nname = \"ci\"\ntenant = \"acme\"\nauthor = \"ci\"\nrole = \"blessed\"\nsecret = \"{TOKEN}\"\n\
+                     [[tokens]]\nname = \"root\"\ntenant = \"acme\"\nauthor = \"root\"\nrole = \"admin\"\nsecret = \"{ADMIN}\"\n"
+                ),
+            )
+            .unwrap();
             let mut child = sandbox
-                .command("server-state", sandbox.dir.path())
+                .command("server-cache", sandbox.dir.path())
                 .args(["serve", "--listen", "127.0.0.1:0", "--durability", "fast"])
                 .args(["--min-free-disk", "0"])
                 .arg("--data-dir")
@@ -142,7 +113,6 @@ mod e2e {
             Self { child, url }
         }
 
-        /// SIGTERM, then the exit status: a graceful shutdown must end with success.
         fn terminate(mut self) -> ExitStatus {
             let signalled = Command::new("kill")
                 .args(["-TERM", &self.child.id().to_string()])
@@ -187,7 +157,7 @@ mode = "build"
 cmd = ["/bin/sh", "-c", "mkdir -p dist/sub && echo hello > dist/out.txt && echo nested > dist/sub/n.txt && echo ran >> '{}' && echo built"]
 inputs = ["src/**"]
 outputs = ["dist"]
-env = ["PATH"]
+passthrough_env = ["PATH"]
 cross_host = true
 "#,
             runlog.display()
@@ -195,7 +165,7 @@ cross_host = true
     }
 
     #[test]
-    fn another_worktree_without_local_state_hits_the_remote_cache() {
+    fn another_worktree_without_local_cache_hits_the_remote_server() {
         let sandbox = Sandbox::new();
         let server = Server::start(&sandbox);
         let runlog = sandbox.path("runlog");
@@ -207,20 +177,21 @@ cross_host = true
         let (a, b) = (sandbox.worktree("a", &files), sandbox.worktree("b", &files));
 
         let first = sandbox
-            .command("sa", &a)
-            .args(["exec", "build", "--server", &server.url, "--token", TOKEN])
+            .command("ca", &a)
+            .args(["run", "build", "--server", &server.url, "--token", TOKEN])
             .output()
             .unwrap();
         assert_eq!(code(&first), 0, "{}", text(&first.stderr));
         assert_eq!(text(&first.stdout), "built\n");
         assert_eq!(fs::read_to_string(&runlog).unwrap(), "ran\n");
+
         let token_file = sandbox.path("token");
         fs::write(&token_file, format!("{TOKEN}\n")).unwrap();
 
-        // A new state directory: nothing local to hit, the result can only come from the server.
+        // A fresh local cache directory: the hit can only come from the remote server.
         let second = sandbox
-            .command("sb", &b)
-            .args(["exec", "build", "--server", &server.url])
+            .command("cb", &b)
+            .args(["run", "build", "--server", &server.url])
             .arg("--token-file")
             .arg(&token_file)
             .output()
@@ -231,11 +202,7 @@ cross_host = true
             "{}",
             text(&second.stderr)
         );
-        assert_eq!(
-            fs::read_to_string(&runlog).unwrap(),
-            "ran\n",
-            "the task ran twice"
-        );
+        assert_eq!(fs::read_to_string(&runlog).unwrap(), "ran\n");
         assert_eq!(tree(&a.join("dist")), tree(&b.join("dist")));
         assert_eq!(
             tree(&b.join("dist")),
@@ -245,9 +212,8 @@ cross_host = true
             ]
         );
 
-        // Admin and cross-host commands against the same server.
         let purge = sandbox.run(
-            "sb",
+            "cb",
             &b,
             &[
                 "purge-author",
@@ -265,8 +231,9 @@ cross_host = true
             "{}",
             text(&purge.stdout)
         );
+
         let refused = sandbox.run(
-            "sb",
+            "cb",
             &b,
             &[
                 "purge-author",
@@ -284,31 +251,9 @@ cross_host = true
             "{}",
             text(&refused.stderr)
         );
-        let superseded = sandbox.run(
-            "sb",
-            &b,
-            &[
-                "supersede",
-                "--repo",
-                "r",
-                "--lineage",
-                "pr-1",
-                "--gen",
-                "2",
-                "--server",
-                &server.url,
-                "--token",
-                TOKEN,
-            ],
-        );
-        assert_eq!(code(&superseded), 0, "{}", text(&superseded.stderr));
-        assert!(
-            text(&superseded.stdout).contains("server: accepted"),
-            "{}",
-            text(&superseded.stdout)
-        );
+
         let login = sandbox.run(
-            "sb",
+            "cb",
             &b,
             &["oidc-login", "--server", &server.url, "--jwt", "a.b.c"],
         );
@@ -328,66 +273,7 @@ cross_host = true
     }
 
     #[test]
-    fn wait_max_leaves_the_job_running_and_attach_replays_it() {
-        let sandbox = Sandbox::new();
-        let repo = sandbox.worktree("repo", &[]);
-
-        let waiting = sandbox.run(
-            "s",
-            &repo,
-            &[
-                "exec",
-                "--wait-max",
-                "150ms",
-                "--json",
-                "--",
-                "/bin/sh",
-                "-c",
-                "echo first; sleep 2; echo second",
-            ],
-        );
-        assert_eq!(code(&waiting), 75, "{}", text(&waiting.stderr));
-        let summary: Value = serde_json::from_slice(&waiting.stdout).unwrap();
-        let job_id = summary["job_id"].as_str().unwrap().to_owned();
-        for field in ["state", "queue_pos", "elapsed_ms", "eta_ms", "tail"] {
-            assert!(
-                summary.get(field).is_some(),
-                "{field} missing from {summary}"
-            );
-        }
-        assert_eq!(summary["state"], "running");
-
-        let attached = sandbox.run("s", &repo, &["attach", &job_id]);
-        assert_eq!(code(&attached), 0, "{}", text(&attached.stderr));
-        assert_eq!(text(&attached.stdout), "first\nsecond\n");
-
-        // The exit code of the job, exactly, from `exec` and again from `attach`.
-        let failing = sandbox.run(
-            "s",
-            &repo,
-            &[
-                "exec",
-                "--json",
-                "--",
-                "/bin/sh",
-                "-c",
-                "echo boom >&2; exit 3",
-            ],
-        );
-        assert_eq!(code(&failing), 3);
-        let failed: Value = serde_json::from_slice(&failing.stdout).unwrap();
-        let again = sandbox.run("s", &repo, &["attach", failed["job_id"].as_str().unwrap()]);
-        assert_eq!(code(&again), 3);
-        assert_eq!(text(&again.stderr), "boom\n");
-
-        let status = sandbox.run("s", &repo, &["status", "--json"]);
-        assert_eq!(code(&status), 0);
-        let status: Value = serde_json::from_slice(&status.stdout).unwrap();
-        assert!(status["daemon"].is_object(), "{status}");
-    }
-
-    #[test]
-    fn init_doctor_and_diagnose_on_a_fake_project() {
+    fn init_doctor_and_diagnose_with_secret_redaction_and_passthrough_env() {
         let sandbox = Sandbox::new();
         let repo = sandbox.worktree(
             "repo",
@@ -401,52 +287,67 @@ cross_host = true
             ],
         );
 
-        let init = sandbox.run("s", &repo, &["init"]);
+        let init = sandbox.run("c", &repo, &["init"]);
         assert_eq!(code(&init), 0, "{}", text(&init.stderr));
         let generated = repo.join("cachette.toml");
         let config = RepoConfig::from_file(&generated).unwrap();
         assert!(
             config.tasks.contains_key("cargo-check") && config.tasks.contains_key("gradle-build")
         );
-        assert_eq!(
-            code(&sandbox.run("s", &repo, &["init"])),
-            1,
-            "init must not overwrite"
-        );
-        assert_eq!(code(&sandbox.run("s", &repo, &["init", "--force"])), 0);
+        assert_eq!(code(&sandbox.run("c", &repo, &["init"])), 1);
+        assert_eq!(code(&sandbox.run("c", &repo, &["init", "--force"])), 0);
 
-        let doctor = sandbox.run("s", &repo, &["doctor"]);
+        let doctor = sandbox.run("c", &repo, &["doctor"]);
         assert_eq!(code(&doctor), 0, "{}", text(&doctor.stdout));
         assert!(
             text(&doctor.stdout).contains("[ok  ] cachette.toml"),
             "{}",
             text(&doctor.stdout)
         );
-        let json = sandbox.run("s", &repo, &["doctor", "--json"]);
+        let json = sandbox.run("c", &repo, &["doctor", "--json"]);
         let checks: Vec<Value> = serde_json::from_slice(&json.stdout).unwrap();
-        assert!(
-            checks.iter().all(|check| check["status"] != "fail"),
-            "{checks:?}"
-        );
+        assert!(checks.iter().all(|check| check["status"] != "fail"));
 
         let mut toml = fs::read_to_string(&generated).unwrap();
         toml.push_str(
-            "\n[tasks.audit]\nmode = \"check\"\ncmd = [\"/bin/sh\", \"-c\", \"echo audited\"]\n\
-         inputs = [\"Cargo.toml\"]\nenv = [\"PATH\"]\nsensitive_env = [\"API_TOKEN\"]\n",
+            "\n[tasks.audit]\nmode = \"check\"\ncmd = [\"/bin/sh\", \"-c\", \"echo audited:$USER_LOCAL\"]\n\
+             inputs = [\"Cargo.toml\"]\npassthrough_env = [\"PATH\", \"USER_LOCAL\"]\nsensitive_env = [\"API_TOKEN\"]\n",
         );
         fs::write(&generated, toml).unwrap();
-        for secret in ["hunter2-first", "hunter2-second"] {
-            let run = sandbox
-                .command("s", &repo)
-                .args(["exec", "audit"])
-                .env("API_TOKEN", secret)
-                .output()
-                .unwrap();
-            assert_eq!(code(&run), 0, "{}", text(&run.stderr));
-            assert_eq!(text(&run.stdout), "audited\n");
-        }
 
-        let diagnose = sandbox.run("s", &repo, &["diagnose", "audit"]);
+        // Changing passthrough_env still hits the cache.
+        let hit1 = sandbox
+            .command("c", &repo)
+            .args(["run", "audit"])
+            .env("API_TOKEN", "hunter2-first")
+            .env("USER_LOCAL", "alice")
+            .output()
+            .unwrap();
+        assert_eq!(code(&hit1), 0, "{}", text(&hit1.stderr));
+        assert_eq!(text(&hit1.stdout), "audited:alice\n");
+
+        let hit2 = sandbox
+            .command("c", &repo)
+            .args(["run", "audit", "--json"])
+            .env("API_TOKEN", "hunter2-first")
+            .env("USER_LOCAL", "bob")
+            .output()
+            .unwrap();
+        assert_eq!(code(&hit2), 0, "{}", text(&hit2.stderr));
+        let outcome: Value = serde_json::from_slice(&hit2.stdout).unwrap();
+        assert_eq!(outcome["cache_hit"], true);
+
+        // Changing sensitive_env causes a miss and is redacted in diagnose.
+        let miss = sandbox
+            .command("c", &repo)
+            .args(["run", "audit"])
+            .env("API_TOKEN", "hunter2-second")
+            .env("USER_LOCAL", "bob")
+            .output()
+            .unwrap();
+        assert_eq!(code(&miss), 0, "{}", text(&miss.stderr));
+
+        let diagnose = sandbox.run("c", &repo, &["diagnose", "audit"]);
         assert_eq!(code(&diagnose), 0, "{}", text(&diagnose.stderr));
         let report = text(&diagnose.stdout);
         assert!(
@@ -455,7 +356,7 @@ cross_host = true
         );
         let json = text(
             &sandbox
-                .run("s", &repo, &["diagnose", "audit", "--json"])
+                .run("c", &repo, &["diagnose", "audit", "--json"])
                 .stdout,
         );
         assert!(json.contains("<redacted>"), "{json}");
@@ -465,7 +366,7 @@ cross_host = true
     }
 
     #[test]
-    fn an_unreachable_server_never_stops_local_execution() {
+    fn an_unreachable_server_never_stops_local_caching() {
         let sandbox = Sandbox::new();
         let runlog = sandbox.path("runlog");
         let config = build_config(&runlog);
@@ -476,44 +377,38 @@ cross_host = true
                 ("src/main.txt", "source"),
             ],
         );
-        // A port that was free a moment ago and has no listener now.
         let closed = {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             format!("http://{}", listener.local_addr().unwrap())
         };
-        let exec = || {
+        let run = || {
             sandbox
-                .command("s", &repo)
-                .args(["exec", "build", "--server", &closed, "--token", TOKEN])
+                .command("c", &repo)
+                .args(["run", "build", "--server", &closed, "--token", TOKEN])
                 .output()
                 .unwrap()
         };
 
-        let first = exec();
+        let first = run();
         assert_eq!(code(&first), 0, "{}", text(&first.stderr));
         assert_eq!(text(&first.stdout), "built\n");
         fs::remove_dir_all(repo.join("dist")).unwrap();
 
-        let second = exec();
+        let second = run();
         assert_eq!(code(&second), 0, "{}", text(&second.stderr));
         assert!(
             text(&second.stderr).contains("cache hit"),
             "{}",
             text(&second.stderr)
         );
-        assert_eq!(
-            fs::read_to_string(&runlog).unwrap(),
-            "ran\n",
-            "the local cache was not used"
-        );
+        assert_eq!(fs::read_to_string(&runlog).unwrap(), "ran\n");
         assert_eq!(
             fs::read_to_string(repo.join("dist/out.txt")).unwrap(),
             "hello\n"
         );
 
-        // The audit reports the server as down without failing.
         let doctor = sandbox
-            .command("s", &repo)
+            .command("c", &repo)
             .args(["doctor", "--server", &closed])
             .output()
             .unwrap();
@@ -534,7 +429,7 @@ cross_host = true
         fs::write(&properties, "org.gradle.jvmargs=-Xmx2g\n").unwrap();
         let run = || {
             sandbox
-                .command("s", &home)
+                .command("c", &home)
                 .args([
                     "setup",
                     "--server",
@@ -558,70 +453,19 @@ cross_host = true
         );
         let init_script =
             fs::read_to_string(home.join(".gradle/init.d/cachette.init.gradle")).unwrap();
-        assert!(
-            init_script.contains("url = 'http://cache.test:8080/gradle/'"),
-            "{init_script}"
-        );
+        assert!(init_script.contains("url = 'http://cache.test:8080/gradle/'"));
         assert!(init_script.contains("allowInsecureProtocol = true"));
 
         let second = run();
         assert_eq!(code(&second), 0);
         assert_eq!(fs::read_to_string(&properties).unwrap(), applied);
-        assert_eq!(
-            text(&second.stdout).matches("unchanged").count(),
-            2,
-            "{}",
-            text(&second.stdout)
-        );
-    }
-
-    #[test]
-    fn run_mode_uses_the_callers_environment_and_never_the_daemons() {
-        let sandbox = Sandbox::new();
-        let repo = sandbox.worktree("repo", &[]);
-
-        // The first client starts the daemon, so the daemon inherits this environment.
-        let first = sandbox
-            .command("s", &repo)
-            .args(["exec", "--", "true"])
-            .env("FOO", "first")
-            .env("DAEMON_ONLY", "leaked")
-            .output()
-            .unwrap();
-        assert_eq!(code(&first), 0, "{}", text(&first.stderr));
-
-        let second = sandbox
-            .command("s", &repo)
-            .args([
-                "exec",
-                "--",
-                "sh",
-                "-c",
-                "echo $FOO:$BAR:${DAEMON_ONLY-unset}",
-            ])
-            .env("FOO", "second")
-            .env("BAR", "ok")
-            .output()
-            .unwrap();
-        assert_eq!(code(&second), 0, "{}", text(&second.stderr));
-        assert_eq!(text(&second.stdout), "second:ok:unset\n");
-
-        // `job.json` carries that environment: nobody else may read it.
-        let jobs = sandbox.path("s/jobs");
-        for job in fs::read_dir(jobs).unwrap().flatten() {
-            let mode = fs::metadata(job.path().join("job.json"))
-                .unwrap()
-                .permissions()
-                .mode();
-            assert_eq!(mode & 0o777, 0o600, "{}", job.path().display());
-        }
+        assert_eq!(text(&second.stdout).matches("unchanged").count(), 2);
     }
 
     #[test]
     fn a_build_whose_outputs_are_not_materialized_never_exits_zero() {
         let sandbox = Sandbox::new();
 
-        // The worktree is edited while the build runs: the outputs describe inputs that are gone.
         let stale = sandbox.path("stale");
         let config = format!(
             r#"version = 1
@@ -631,7 +475,7 @@ mode = "build"
 cmd = ["/bin/sh", "-c", "mkdir -p dist && echo out > dist/o.txt && echo edited > '{}/src/main.txt'"]
 inputs = ["src/**"]
 outputs = ["dist"]
-env = ["PATH"]
+passthrough_env = ["PATH"]
 "#,
             stale.display()
         );
@@ -639,7 +483,7 @@ env = ["PATH"]
             "stale",
             &[("cachette.toml", &config), ("src/main.txt", "source")],
         );
-        let run = sandbox.run("s", &stale, &["exec", "build"]);
+        let run = sandbox.run("c", &stale, &["run", "build"]);
         assert_eq!(code(&run), 76, "{}", text(&run.stderr));
         assert!(
             text(&run.stderr).contains("stale worktree: outputs skipped"),
@@ -648,14 +492,14 @@ env = ["PATH"]
         );
         assert!(!stale.join("dist").exists(), "nothing may be written");
 
-        // A cached archive that cannot be restored.
+        // A corrupted local archive is refused and exits non-zero.
         let runlog = sandbox.path("runlog");
         let config = build_config(&runlog);
         let repo = sandbox.worktree(
             "repo",
             &[("cachette.toml", &config), ("src/main.txt", "source")],
         );
-        let built = sandbox.run("t", &repo, &["exec", "build"]);
+        let built = sandbox.run("t", &repo, &["run", "build"]);
         assert_eq!(code(&built), 0, "{}", text(&built.stderr));
         let archive = fs::read_dir(sandbox.path("t/actions"))
             .unwrap()
@@ -665,7 +509,7 @@ env = ["PATH"]
             .unwrap();
         fs::write(&archive, b"not a zstd stream").unwrap();
         fs::remove_dir_all(repo.join("dist")).unwrap();
-        let refused = sandbox.run("t", &repo, &["exec", "build"]);
+        let refused = sandbox.run("t", &repo, &["run", "build"]);
         assert_ne!(code(&refused), 0, "{}", text(&refused.stderr));
         assert!(
             text(&refused.stderr).contains("cannot restore outputs"),
@@ -673,85 +517,5 @@ env = ["PATH"]
             text(&refused.stderr)
         );
         assert!(!repo.join("dist").exists());
-    }
-
-    #[test]
-    fn per_job_server_override_and_passthrough_env_and_live_wait_max() {
-        let sandbox = Sandbox::new();
-        let server = Server::start(&sandbox);
-        let runlog = sandbox.path("runlog");
-        let config = format!(
-            r#"version = 1
-
-[tasks.check]
-mode = "check"
-cmd = ["/bin/sh", "-c", "echo home=$HOME_OVERRIDE && echo ran >> '{}'"]
-inputs = ["src/**"]
-passthrough_env = ["PATH", "HOME_OVERRIDE"]
-cross_host = true
-"#,
-            runlog.display()
-        );
-        let files = [
-            ("cachette.toml", config.as_str()),
-            ("src/main.txt", "source"),
-        ];
-        let (a, b) = (sandbox.worktree("a", &files), sandbox.worktree("b", &files));
-
-        // Start daemon "sa" with NO server configured at all.
-        let warmup = sandbox.run("sa", &a, &["exec", "--", "true"]);
-        assert_eq!(code(&warmup), 0, "{}", text(&warmup.stderr));
-
-        // Now pass --server / --token on the already-running daemon: it must publish remotely.
-        let first = sandbox
-            .command("sa", &a)
-            .args(["exec", "check", "--server", &server.url, "--token", TOKEN])
-            .env("HOME_OVERRIDE", "/Users/alice")
-            .output()
-            .unwrap();
-        assert_eq!(code(&first), 0, "{}", text(&first.stderr));
-        assert_eq!(text(&first.stdout), "home=/Users/alice\n");
-        assert_eq!(fs::read_to_string(&runlog).unwrap(), "ran\n");
-
-        // Second host with a different passthrough_env value must still hit the remote cache!
-        let second = sandbox
-            .command("sb", &b)
-            .args(["exec", "check", "--server", &server.url, "--token", TOKEN])
-            .env("HOME_OVERRIDE", "/home/runner")
-            .output()
-            .unwrap();
-        assert_eq!(code(&second), 0, "{}", text(&second.stderr));
-        assert!(
-            text(&second.stderr).contains("cache hit"),
-            "{}",
-            text(&second.stderr)
-        );
-        assert_eq!(fs::read_to_string(&runlog).unwrap(), "ran\n");
-
-        // Text-mode --wait-max streams live stdout before exiting 75.
-        let streaming = sandbox.run(
-            "sa",
-            &a,
-            &[
-                "exec",
-                "--wait-max",
-                "400ms",
-                "--",
-                "/bin/sh",
-                "-c",
-                "echo streamed-live; sleep 1.5; echo late",
-            ],
-        );
-        assert_eq!(code(&streaming), 75, "{}", text(&streaming.stderr));
-        assert!(
-            text(&streaming.stdout).contains("streamed-live"),
-            "expected live output before timeout, got: {:?}",
-            text(&streaming.stdout)
-        );
-        assert!(
-            text(&streaming.stderr).contains("cachette attach "),
-            "{}",
-            text(&streaming.stderr)
-        );
     }
 }

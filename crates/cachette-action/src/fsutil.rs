@@ -1,4 +1,4 @@
-//! Small filesystem helpers shared by the guardian, the daemon and the caches.
+//! Small filesystem helpers shared by the runner, output restoration, and local cache.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -12,7 +12,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use uuid::Uuid;
 
-use crate::error::ExecError;
+use crate::error::ActionError;
 
 pub(crate) fn now_epoch_ms() -> u64 {
     SystemTime::now()
@@ -21,28 +21,15 @@ pub(crate) fn now_epoch_ms() -> u64 {
 }
 
 /// Writes `value` next to `path` and renames it into place, so readers never see a torn file.
-///
-/// Uses POSIX atomic rename without `fsync`: suitable for ephemeral supervisor state (`job.json`,
-/// `meta.json`, `exit.json`, duration stats) that only needs cross-process visibility on a live OS.
-pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), ExecError> {
-    let bytes = serde_json::to_vec_pretty(value).map_err(ExecError::json(path))?;
-    write_bytes_atomic(path, &bytes)
+pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), ActionError> {
+    let bytes = serde_json::to_vec_pretty(value).map_err(ActionError::json(path))?;
+    write_atomic(path, &bytes, SyncMode::Atomic)
 }
 
 /// Like [`write_json_atomic`], plus `sync_all` before rename for persistent local cache entries.
-pub(crate) fn write_json_durable<T: Serialize>(path: &Path, value: &T) -> Result<(), ExecError> {
-    let bytes = serde_json::to_vec_pretty(value).map_err(ExecError::json(path))?;
-    write_atomic_with_mode(path, &bytes, 0o666, SyncMode::Durable)
-}
-
-/// Like [`write_json_atomic`], for a file that may hold secrets: readable by its owner only.
-pub(crate) fn write_json_private<T: Serialize>(path: &Path, value: &T) -> Result<(), ExecError> {
-    let bytes = serde_json::to_vec_pretty(value).map_err(ExecError::json(path))?;
-    write_atomic_with_mode(path, &bytes, 0o600, SyncMode::Atomic)
-}
-
-pub(crate) fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), ExecError> {
-    write_atomic_with_mode(path, bytes, 0o666, SyncMode::Atomic)
+pub(crate) fn write_json_durable<T: Serialize>(path: &Path, value: &T) -> Result<(), ActionError> {
+    let bytes = serde_json::to_vec_pretty(value).map_err(ActionError::json(path))?;
+    write_atomic(path, &bytes, SyncMode::Durable)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -51,12 +38,7 @@ enum SyncMode {
     Durable,
 }
 
-fn write_atomic_with_mode(
-    path: &Path,
-    bytes: &[u8],
-    mode: u32,
-    sync: SyncMode,
-) -> Result<(), ExecError> {
+fn write_atomic(path: &Path, bytes: &[u8], sync: SyncMode) -> Result<(), ActionError> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let name = path
         .file_name()
@@ -66,7 +48,7 @@ fn write_atomic_with_mode(
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(mode)
+            .mode(0o666)
             .open(&tmp)?;
         file.write_all(bytes)?;
         if sync == SyncMode::Durable {
@@ -76,26 +58,26 @@ fn write_atomic_with_mode(
     })();
     result.map_err(|e| {
         let _ = fs::remove_file(&tmp);
-        ExecError::Io {
+        ActionError::Io {
             path: path.to_path_buf(),
             source: e,
         }
     })
 }
 
-pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T, ExecError> {
-    let bytes = fs::read(path).map_err(ExecError::io(path))?;
-    serde_json::from_slice(&bytes).map_err(ExecError::json(path))
+pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T, ActionError> {
+    let bytes = fs::read(path).map_err(ActionError::io(path))?;
+    serde_json::from_slice(&bytes).map_err(ActionError::json(path))
 }
 
 /// Like [`read_json`], but a missing file is `None`.
-pub(crate) fn read_json_opt<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, ExecError> {
+pub(crate) fn read_json_opt<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, ActionError> {
     match fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .map(Some)
-            .map_err(ExecError::json(path)),
+            .map_err(ActionError::json(path)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(ExecError::Io {
+        Err(e) => Err(ActionError::Io {
             path: path.to_path_buf(),
             source: e,
         }),
@@ -108,31 +90,28 @@ pub(crate) struct FileLock {
     _file: File,
 }
 
-/// The result of a non-blocking lock attempt.
-#[derive(Debug)]
-pub(crate) enum LockAttempt {
-    Acquired(FileLock),
-    Busy,
-}
-
-fn open_lock_file(path: &Path) -> Result<File, ExecError> {
-    // `File` descriptors are `O_CLOEXEC` in Rust, so spawned commands never inherit the lock.
+fn open_lock_file(path: &Path) -> Result<File, ActionError> {
     OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .open(path)
-        .map_err(ExecError::io(path))
+        .map_err(ActionError::io(path))
 }
 
-fn errno_to_io(errno: Errno) -> io::Error {
-    io::Error::from(errno)
+/// Result of a non-blocking lock attempt (used in tests).
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) enum LockAttempt {
+    Acquired(#[expect(dead_code, reason = "keeps the flock held while tested")] FileLock),
+    Busy,
 }
 
 impl FileLock {
-    /// Takes the lock without waiting.
-    pub(crate) fn try_acquire(path: &Path) -> Result<LockAttempt, ExecError> {
+    /// Takes the exclusive lock without waiting.
+    #[cfg(test)]
+    pub(crate) fn try_acquire(path: &Path) -> Result<LockAttempt, ActionError> {
         let file = open_lock_file(path)?;
         loop {
             match flock(&file, FlockOperation::NonBlockingLockExclusive) {
@@ -140,47 +119,39 @@ impl FileLock {
                 Err(Errno::WOULDBLOCK) => return Ok(LockAttempt::Busy),
                 Err(Errno::INTR) => {}
                 Err(e) => {
-                    return Err(ExecError::Io {
+                    return Err(ActionError::Io {
                         path: path.to_path_buf(),
-                        source: errno_to_io(e),
+                        source: io::Error::from(e),
                     });
                 }
             }
         }
     }
 
-    /// Waits until the lock is free.
-    pub(crate) fn acquire(path: &Path) -> Result<Self, ExecError> {
+    /// Waits until the exclusive lock is free.
+    pub(crate) fn acquire(path: &Path) -> Result<Self, ActionError> {
         Self::acquire_as(path, FlockOperation::LockExclusive)
     }
 
     /// Waits until no writer holds the lock; other shared holders do not block.
-    pub(crate) fn acquire_shared(path: &Path) -> Result<Self, ExecError> {
+    pub(crate) fn acquire_shared(path: &Path) -> Result<Self, ActionError> {
         Self::acquire_as(path, FlockOperation::LockShared)
     }
 
-    fn acquire_as(path: &Path, operation: FlockOperation) -> Result<Self, ExecError> {
+    fn acquire_as(path: &Path, operation: FlockOperation) -> Result<Self, ActionError> {
         let file = open_lock_file(path)?;
         loop {
             match flock(&file, operation) {
                 Ok(()) => return Ok(Self { _file: file }),
                 Err(Errno::INTR) => {}
                 Err(e) => {
-                    return Err(ExecError::Io {
+                    return Err(ActionError::Io {
                         path: path.to_path_buf(),
-                        source: errno_to_io(e),
+                        source: io::Error::from(e),
                     });
                 }
             }
         }
-    }
-
-    /// Whether another descriptor holds the lock. A missing lock file counts as free.
-    pub(crate) fn is_held(path: &Path) -> Result<bool, ExecError> {
-        if !path.exists() {
-            return Ok(false);
-        }
-        Ok(matches!(Self::try_acquire(path)?, LockAttempt::Busy))
     }
 }
 
@@ -221,21 +192,4 @@ fn make_dirs_writable(dir: &Path) {
             make_dirs_writable(&entry.path());
         }
     }
-}
-
-/// Reads at most the last `max` bytes of a file as text; a missing file is empty.
-pub(crate) fn tail_of(path: &Path, max: u64) -> String {
-    use std::io::{Read, Seek, SeekFrom};
-    let Ok(mut file) = File::open(path) else {
-        return String::new();
-    };
-    let len = file.metadata().map_or(0, |m| m.len());
-    if file.seek(SeekFrom::Start(len.saturating_sub(max))).is_err() {
-        return String::new();
-    }
-    let mut bytes = Vec::new();
-    if file.take(max).read_to_end(&mut bytes).is_err() {
-        return String::new();
-    }
-    String::from_utf8_lossy(&bytes).into_owned()
 }

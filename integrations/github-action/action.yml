@@ -1,7 +1,7 @@
 name: Cachette
 description: >-
   Install cachette, log in to a Cachette server with the GitHub OIDC token of the run, and
-  optionally run a task of cachette.toml under the host supervisor.
+  optionally run a cached task from cachette.toml.
 author: mediavee
 
 # The job needs `permissions: id-token: write` for the OIDC login.
@@ -12,7 +12,7 @@ author: mediavee
 #       version: 2.0.0
 #       task: test
 #
-# Later steps see CACHETTE_SERVER and CACHETTE_TOKEN, so `cachette exec`, Gradle, sccache and
+# Later steps see CACHETTE_SERVER and CACHETTE_TOKEN, so `cachette run`, Gradle, sccache and
 # Turborepo configured by `cachette setup` use the cache without further wiring.
 
 inputs:
@@ -35,12 +35,7 @@ inputs:
     description: The `aud` claim to request from GitHub. Defaults to the server URL.
     default: ""
   task:
-    description: Task of cachette.toml to run with `cachette exec` after the login. Nothing runs when empty.
-    default: ""
-  wait-max:
-    description: >-
-      Duration such as 20m. `cachette exec` stops waiting then and exits with code 75, leaving the
-      job running.
+    description: Task of cachette.toml to run with `cachette run` after the login. Nothing runs when empty.
     default: ""
   working-directory:
     description: Directory of the project, where cachette.toml lives.
@@ -119,9 +114,4 @@ runs:
       working-directory: ${{ inputs.working-directory }}
       env:
         TASK: ${{ inputs.task }}
-        WAIT_MAX: ${{ inputs.wait-max }}
-        CACHETTE_REPO: ${{ github.repository }}
-        CACHETTE_LINEAGE: ${{ github.event.pull_request.number || github.ref_name }}
-        CACHETTE_GEN: ${{ github.run_number }}
-        CACHETTE_REF: ${{ github.head_ref || github.ref_name }}
-      run: cachette exec "$TASK" ${WAIT_MAX:+--wait-max "$WAIT_MAX"}
+      run: cachette run "$TASK"

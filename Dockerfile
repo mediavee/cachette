@@ -35,7 +35,7 @@ FROM ${SOURCE} AS artifact
 
 FROM scratch
 LABEL org.opencontainers.image.title="cachette" \
-      org.opencontainers.image.description="Distributed build cache and local job supervisor" \
+      org.opencontainers.image.description="Multi-protocol build and action cache with strict trust domains" \
       org.opencontainers.image.source="https://github.com/mediavee/cachette" \
       org.opencontainers.image.licenses="MIT OR Apache-2.0"
 

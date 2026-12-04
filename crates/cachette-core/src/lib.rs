@@ -1,7 +1,7 @@
-//! Core domain types, action hashing, configuration, and protocol contracts for Cachette v2.
+//! Core domain types, action hashing, configuration, and protocol contracts for Cachette.
 //!
-//! This crate is pure: it performs no network access and spawns no jobs. The only I/O it does is
-//! reading configuration files and probing the host in [`config::HostConfig::default_detected`].
+//! This crate is pure: it performs no network access and spawns no child processes. The only
+//! OS interaction is reading `cachette.toml` and reading the machine hostname via `uname`.
 
 pub mod action;
 pub mod auth;

@@ -10,8 +10,8 @@ use cachette_core::action::ActionVerdict;
 use cachette_core::auth::TrustTier;
 use cachette_core::key::{CacheKey, CacheProtocol, ContentHash};
 use cachette_core::protocol::{
-    AdminPurgeRequest, AdminPurgeResponse, CompleteRequest, FlakeEvent, OidcExchangeRequest,
-    OidcExchangeResponse, SupersedeApiRequest,
+    AdminPurgeRequest, AdminPurgeResponse, ClaimRequest, CompleteRequest, FlakeEvent,
+    OidcExchangeRequest, OidcExchangeResponse,
 };
 use cachette_store::{EntryMeta, FlakeRecord, GetStream, ObjectMeta, PutRequest, StoreError};
 use futures_util::stream;
@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use tokio::task;
 
 use crate::auth::Identity;
-use crate::coord::{ClaimAnswer, ClaimBody, SupersedeAnswer, WriteKind, WriteLease};
+use crate::coord::{ClaimAnswer, WriteKind, WriteLease};
 use crate::routes::{App, HttpError, JSON_LIMIT, ResponseTier, blobs};
 
 const ACTION: CacheProtocol = CacheProtocol::Action;
@@ -47,7 +47,6 @@ pub(super) fn router() -> Router<Arc<App>> {
         )
         .route("/api/v1/exec/claim", post(claim))
         .route("/api/v1/exec/complete", post(complete))
-        .route("/api/v1/exec/supersede", post(supersede))
         .route("/api/v1/flakes", get(get_flakes).post(post_flake))
         .route("/api/v1/admin/purge", post(purge))
 }
@@ -63,12 +62,12 @@ async fn exchange(
 async fn claim(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
-    Json(body): Json<ClaimBody>,
+    Json(request): Json<ClaimRequest>,
 ) -> Result<Response, HttpError> {
     let identity = app.auth.authenticate(&headers)?;
     let tier = identity.role.write_tier().ok_or(HttpError::Forbidden)?;
     app.metrics.claims.increment(1);
-    let response = match available_verdict(&app, &identity, body.request.action_key).await {
+    let response = match available_verdict(&app, &identity, request.action_key).await {
         Ok((record, tier)) => (
             ResponseTier(tier),
             Json(ClaimAnswer::cached(record.verdict)),
@@ -76,7 +75,7 @@ async fn claim(
             .into_response(),
         Err(HttpError::NotFound) => (
             ResponseTier(tier),
-            Json(app.coord.claim_action(&identity, body)?),
+            Json(app.coord.claim_action(&identity, request)?),
         )
             .into_response(),
         Err(error) => return Err(error),
@@ -98,17 +97,6 @@ async fn complete(
         token: &request.lease_token,
     };
     write_verdict(app, identity, request.verdict, Some(lease)).await
-}
-
-async fn supersede(
-    State(app): State<Arc<App>>,
-    headers: HeaderMap,
-    Json(request): Json<SupersedeApiRequest>,
-) -> Result<Json<SupersedeAnswer>, HttpError> {
-    let identity = app.auth.authenticate(&headers)?;
-    let answer = app.coord.supersede(&identity, &request)?;
-    app.metrics.supersedes.increment(1);
-    Ok(Json(answer))
 }
 
 async fn get_verdict(

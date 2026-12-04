@@ -1,4 +1,4 @@
-//! The optional HTTP client for the cache server.
+//! The optional HTTP client for the remote Cachette server.
 //!
 //! Every call degrades gracefully: an unreachable, slow or misbehaving server yields `None` or
 //! `false`, never an error, and local execution carries on alone.
@@ -10,11 +10,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use cachette_core::action::ActionVerdict;
-use cachette_core::config::HostConfig;
 use cachette_core::key::ContentHash;
-use cachette_core::protocol::{
-    ClaimRequest, ClaimResponse, CompleteRequest, FlakeEvent, LineageSpec, SupersedeApiRequest,
-};
+use cachette_core::protocol::{ClaimRequest, ClaimResponse, CompleteRequest, FlakeEvent};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use ureq::Agent;
@@ -22,12 +19,10 @@ use ureq::SendBody;
 
 use crate::outputs::hash_file;
 
-/// `POST`: ask to execute an action.
+/// `POST`: ask to execute an action under a singleflight lease.
 pub const PATH_CLAIM: &str = "/api/v1/exec/claim";
 /// `POST`: publish the verdict of a claimed action.
 pub const PATH_COMPLETE: &str = "/api/v1/exec/complete";
-/// `POST`: cancel older generations of a lineage across hosts.
-pub const PATH_SUPERSEDE: &str = "/api/v1/exec/supersede";
 /// `POST`: report a flake.
 pub const PATH_FLAKES: &str = "/api/v1/flakes";
 
@@ -62,26 +57,26 @@ impl fmt::Debug for Lease {
     }
 }
 
-/// The claim body: the core request plus the lineage that makes the lease cancellable.
-#[derive(Serialize)]
-struct ClaimBody<'a> {
-    #[serde(flatten)]
-    request: &'a ClaimRequest,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    lineage: Option<&'a LineageSpec>,
-}
-
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(600);
 
-/// A client of the cache server, built from the host settings.
-#[derive(Debug, Clone)]
+/// Client of a remote Cachette server.
+#[derive(Clone)]
 pub struct RemoteClient {
     agent: Agent,
     transfer_agent: Agent,
     base: String,
     token: Option<String>,
+}
+
+impl fmt::Debug for RemoteClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RemoteClient")
+            .field("base", &self.base)
+            .field("has_token", &self.token.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 fn agent(timeout: Duration) -> Agent {
@@ -94,11 +89,9 @@ fn agent(timeout: Duration) -> Agent {
 }
 
 impl RemoteClient {
-    /// A client for `server_url`, reading the bearer token from `token_file` when set.
-    /// A missing or unreadable token file only means the requests go out unauthenticated.
-    pub fn new(server_url: &str, token_file: Option<&Path>) -> Self {
-        let token = token_file
-            .and_then(|path| fs::read_to_string(path).ok())
+    /// Builds a client for `server_url` with an optional bearer token.
+    pub fn new(server_url: &str, token: Option<String>) -> Self {
+        let token = token
             .map(|text| text.trim().to_owned())
             .filter(|text| !text.is_empty());
         Self {
@@ -107,14 +100,6 @@ impl RemoteClient {
             base: server_url.trim_end_matches('/').to_owned(),
             token,
         }
-    }
-
-    /// The client of a host, `None` when it has no server configured.
-    pub fn from_host(host: &HostConfig) -> Option<Self> {
-        host.server_url
-            .as_deref()
-            .filter(|url| !url.is_empty())
-            .map(|url| Self::new(url, host.token_file.as_deref()))
     }
 
     fn url(&self, path: &str) -> String {
@@ -143,14 +128,9 @@ impl RemoteClient {
         response.body_mut().read_json().ok()
     }
 
-    /// Asks the server whether this host may execute `request.action_key`; `lineage` lets a
-    /// newer generation cancel the lease across hosts (absent for an anonymous job).
-    pub fn claim(
-        &self,
-        request: &ClaimRequest,
-        lineage: Option<&LineageSpec>,
-    ) -> Option<ClaimResponse> {
-        self.post_json(PATH_CLAIM, &ClaimBody { request, lineage })
+    /// Asks the server whether this host may execute `request.action_key`.
+    pub fn claim(&self, request: &ClaimRequest) -> Option<ClaimResponse> {
+        self.post_json(PATH_CLAIM, request)
     }
 
     /// Publishes a verdict under the fencing token of a granted claim.
@@ -162,12 +142,6 @@ impl RemoteClient {
     /// Tells the server about a flake.
     pub fn report_flake(&self, event: &FlakeEvent) -> bool {
         self.post_json::<_, serde_json::Value>(PATH_FLAKES, event)
-            .is_some()
-    }
-
-    /// Cancels the older generations of a lineage on every host.
-    pub fn supersede(&self, request: &SupersedeApiRequest) -> bool {
-        self.post_json::<_, serde_json::Value>(PATH_SUPERSEDE, request)
             .is_some()
     }
 
@@ -195,8 +169,8 @@ impl RemoteClient {
 
     /// Downloads the outputs archive of an action to `dest`.
     ///
-    /// The archive is kept only when its BLAKE3 digest is `expected` (the `outputs_hash` of the
-    /// verdict): a server, or whoever sits between, must not be able to swap it.
+    /// The archive is kept only when its BLAKE3 digest equals `expected` (the `outputs_hash` of
+    /// the verdict).
     pub fn download_outputs(&self, key: &ContentHash, expected: &ContentHash, dest: &Path) -> bool {
         let Some(mut response) = self.get(&self.transfer_agent, &outputs_path(key)) else {
             return false;
@@ -214,8 +188,7 @@ impl RemoteClient {
         verified
     }
 
-    /// Uploads the outputs archive of an action. During a lease, `lease` must be the one of the
-    /// granting claim: the server refuses unfenced uploads.
+    /// Uploads the outputs archive of an action fenced by `lease`.
     pub fn upload_outputs(&self, key: &ContentHash, archive: &Path, lease: Option<&Lease>) -> bool {
         let Ok(mut file) = File::open(archive) else {
             return false;
@@ -250,7 +223,6 @@ mod tests {
 
     #[test]
     fn an_offline_server_degrades_to_nothing() {
-        // Port 0 yields a free port that nothing listens on once the listener is dropped.
         let port = TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
@@ -265,7 +237,7 @@ mod tests {
             task_name: "t".to_owned(),
             lease_secs: 60,
         };
-        assert!(client.claim(&claim, None).is_none());
+        assert!(client.claim(&claim).is_none());
         let dir = tempfile::tempdir().unwrap();
         assert!(!client.download_outputs(&key, &key, &dir.path().join("o")));
         assert!(!dir.path().join("o").exists());
@@ -276,12 +248,5 @@ mod tests {
             lease_token: "t".to_owned(),
         };
         assert!(!client.upload_outputs(&key, &archive, Some(&lease)));
-        assert!(
-            RemoteClient::from_host(&HostConfig {
-                server_url: None,
-                ..HostConfig::default_detected()
-            })
-            .is_none()
-        );
     }
 }

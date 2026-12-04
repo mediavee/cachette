@@ -1,4 +1,4 @@
-//! Helpers shared by the subcommands: terminal output, host settings, server credentials.
+//! Helpers shared by the subcommands: terminal output, cache path resolution, and HTTP client.
 
 use std::fs;
 use std::io::{self, Write};
@@ -7,15 +7,12 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use cachette_core::config::{HostConfig, RepoConfig};
-use cachette_core::key::ContentHash;
+use cachette_action::DEFAULT_LOCAL_CACHE_MAX_BYTES;
+use cachette_core::config::{RepoConfig, default_cache_dir};
 use serde::Serialize;
 use ureq::Agent;
 
-use crate::cli::{ServerArgs, StateArgs};
-
-/// Exit code of `exec --wait-max` when the job is still running (`EX_TEMPFAIL`).
-pub(crate) const EXIT_STILL_RUNNING: u8 = 75;
+use crate::cli::{CacheArgs, ServerArgs};
 
 const REPO_CONFIG: &str = "cachette.toml";
 
@@ -55,6 +52,40 @@ pub(crate) fn config_dir() -> Result<PathBuf> {
     }
 }
 
+/// Resolves the local action cache directory and size budget.
+pub(crate) fn resolve_cache(args: &CacheArgs) -> Result<(PathBuf, u64)> {
+    let dir = match &args.cache_dir {
+        Some(path) => std::path::absolute(path)
+            .with_context(|| format!("cannot resolve {}", path.display()))?,
+        None => default_cache_dir(),
+    };
+    let max_bytes = args.cache_max_size.unwrap_or(DEFAULT_LOCAL_CACHE_MAX_BYTES);
+    Ok((dir, max_bytes))
+}
+
+/// Resolves the remote server URL and bearer token from CLI flags / env / `cachette.toml`.
+pub(crate) fn resolve_server(
+    args: &ServerArgs,
+    repo_server: Option<&str>,
+) -> Result<(Option<String>, Option<String>)> {
+    let url = args
+        .server
+        .clone()
+        .or_else(|| repo_server.map(str::to_owned))
+        .filter(|url| !url.is_empty());
+    let token = if let Some(token) = &args.token {
+        Some(token.clone())
+    } else if let Some(path) = &args.token_file {
+        let text = fs::read_to_string(path)
+            .with_context(|| format!("cannot read token file {}", path.display()))?;
+        let trimmed = text.trim().to_owned();
+        (!trimmed.is_empty()).then_some(trimmed)
+    } else {
+        None
+    };
+    Ok((url, token))
+}
+
 /// Writes `bytes` to `path` through a temporary file in the same directory, so a reader never
 /// sees half of it. `mode` is the Unix permission of the result.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
@@ -77,111 +108,6 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
 fn file_name(path: &Path) -> String {
     path.file_name()
         .map_or_else(String::new, |name| name.to_string_lossy().into_owned())
-}
-
-/// Writes `path` unless it already holds exactly `bytes`.
-pub(crate) fn write_if_changed(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
-    if fs::read(path).is_ok_and(|current| current == bytes) {
-        return Ok(());
-    }
-    write_atomic(path, bytes, mode)
-}
-
-/// The settings of this host, and where they came from.
-#[derive(Debug)]
-pub(crate) struct Host {
-    /// The effective settings, after the flags were applied.
-    pub(crate) config: HostConfig,
-    from_file: Option<(PathBuf, HostConfig)>,
-}
-
-/// `host.toml` of the user, when there is one.
-fn default_host_file() -> Option<PathBuf> {
-    config_dir()
-        .ok()
-        .map(|dir| dir.join("cachette").join("host.toml"))
-        .filter(|path| path.is_file())
-}
-
-/// Loads `host.toml` (the flag, else the default location, else detected settings) and applies
-/// the state directory override.
-pub(crate) fn load_host(args: &StateArgs) -> Result<Host> {
-    let file = args.host_config.clone().or_else(default_host_file);
-    let (mut config, from_file) = match file {
-        Some(path) => {
-            let config = HostConfig::from_file(&path)
-                .with_context(|| format!("invalid host config {}", path.display()))?;
-            (config.clone(), Some((path, config)))
-        }
-        None => (HostConfig::default_detected(), None),
-    };
-    if let Some(dir) = &args.state_dir {
-        config.state_dir = absolute(dir)?;
-    }
-    Ok(Host { config, from_file })
-}
-
-fn absolute(path: &Path) -> Result<PathBuf> {
-    std::path::absolute(path).with_context(|| format!("cannot resolve {}", path.display()))
-}
-
-impl Host {
-    /// Settings that did not come from a file.
-    pub(crate) fn detected(config: HostConfig) -> Self {
-        Self {
-            config,
-            from_file: None,
-        }
-    }
-
-    pub(crate) fn state_dir(&self) -> &Path {
-        &self.config.state_dir
-    }
-
-    /// A `host.toml` that carries the effective settings, for a daemon this process may start.
-    ///
-    /// The file the user wrote is used as is when no flag changed anything; otherwise the
-    /// settings are written next to the state, where only this host reads them.
-    pub(crate) fn config_file_for_daemon(&self) -> Result<PathBuf> {
-        if let Some((path, original)) = &self.from_file
-            && *original == self.config
-        {
-            return absolute(path);
-        }
-        let path = self.state_dir().join("host.effective.toml");
-        let text = toml::to_string(&self.config).context("cannot serialize the host settings")?;
-        write_if_changed(&path, text.as_bytes(), 0o600)?;
-        Ok(path)
-    }
-
-    /// Points the settings at the server of the flags, falling back to `repo_server`.
-    ///
-    /// A token given by value goes to a private file, because a daemon only reads a path.
-    pub(crate) fn apply_server(
-        &mut self,
-        args: &ServerArgs,
-        repo_server: Option<&str>,
-    ) -> Result<()> {
-        if let Some(url) = &args.server {
-            self.config.server_url = Some(url.clone());
-        } else if self.config.server_url.as_deref().is_none_or(str::is_empty) {
-            self.config.server_url = repo_server.map(str::to_owned);
-        }
-        if let Some(token) = &args.token {
-            // Key the file by a hash of the token so concurrent repos with different tokens
-            // sharing one host daemon never overwrite each other's credentials.
-            let digest = ContentHash::of(token.as_bytes()).to_hex();
-            let path = self
-                .state_dir()
-                .join("tokens")
-                .join(format!("{}.token", &digest[..16]));
-            write_if_changed(&path, format!("{token}\n").as_bytes(), 0o600)?;
-            self.config.token_file = Some(path);
-        } else if let Some(path) = &args.token_file {
-            self.config.token_file = Some(absolute(path)?);
-        }
-        Ok(())
-    }
 }
 
 /// Looks for `cachette.toml` in `start` and its parents.
@@ -229,13 +155,6 @@ pub(crate) fn join_url(base: &str, path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_shipped_host_example_is_valid() {
-        let host =
-            HostConfig::from_toml_str(include_str!("../../../contrib/host.example.toml")).unwrap();
-        assert_eq!(host.slots["heavy"], 2);
-    }
 
     #[test]
     fn urls_join_with_one_slash() {

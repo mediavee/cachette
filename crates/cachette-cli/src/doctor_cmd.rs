@@ -1,4 +1,5 @@
-//! `cachette doctor`: audits the project, the host and the server connection.
+//! `cachette doctor`: audits `cachette.toml`, cache disk space, server connection, and build
+//! caching anti-patterns.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -7,14 +8,12 @@ use std::time::Duration;
 
 use anyhow::Result;
 use bytesize::ByteSize;
-use cachette_core::config::HostConfig;
-use cachette_exec::{Client, ExecError};
 use rustix::fs::statvfs;
 use serde::Serialize;
 
 use crate::cli::DoctorArgs;
 use crate::common::{
-    Host, find_repo_config, http_agent, join_url, load_host, out, out_json, working_dir,
+    find_repo_config, http_agent, join_url, out, out_json, resolve_cache, working_dir,
 };
 
 const FAIL_BELOW_FREE: u64 = 256 * 1024 * 1024;
@@ -59,13 +58,11 @@ pub(crate) fn run(args: &DoctorArgs) -> Result<ExitCode> {
     let mut report = Report::default();
 
     let repo_server = check_repo_config(&mut report, &cwd);
-    let host = check_host(&mut report, args);
-    check_disk(&mut report, &host.config);
-    check_daemon(&mut report, &host.config);
+    let (cache_dir, _) = resolve_cache(&args.cache)?;
+    check_disk(&mut report, &cache_dir);
     let server = args
         .server
         .clone()
-        .or_else(|| host.config.server_url.clone())
         .or(repo_server)
         .filter(|url| !url.is_empty());
     check_server(&mut report, server.as_deref());
@@ -90,7 +87,6 @@ pub(crate) fn run(args: &DoctorArgs) -> Result<ExitCode> {
     })
 }
 
-/// Returns the `server_url` of `cachette.toml`, which doctor probes when nothing else is set.
 fn check_repo_config(report: &mut Report, cwd: &Path) -> Option<String> {
     match find_repo_config(cwd) {
         Ok(Some((root, config))) => {
@@ -109,7 +105,7 @@ fn check_repo_config(report: &mut Report, cwd: &Path) -> Option<String> {
             report.add(
                 "cachette.toml",
                 Status::Warn,
-                "none found: run `cachette init`",
+                "none found: run `cachette init` (optional if using only native Gradle/sccache/Turbo/Bazel endpoints)",
             );
             None
         }
@@ -120,50 +116,18 @@ fn check_repo_config(report: &mut Report, cwd: &Path) -> Option<String> {
     }
 }
 
-fn check_host(report: &mut Report, args: &DoctorArgs) -> Host {
-    match load_host(&args.state) {
-        Ok(host) => {
-            let pools: Vec<String> = host
-                .config
-                .slots
-                .iter()
-                .map(|(name, capacity)| format!("{name}={capacity}"))
-                .collect();
-            report.add(
-                "host.toml",
-                Status::Ok,
-                format!(
-                    "host {}, slots {}, state in {}",
-                    host.config.host_id,
-                    pools.join(","),
-                    host.state_dir().display()
-                ),
-            );
-            host
-        }
-        Err(error) => {
-            report.add("host.toml", Status::Fail, format!("{error:#}"));
-            // Later checks still deserve to run, on what this machine looks like.
-            let mut fallback = args.state.clone();
-            fallback.host_config = None;
-            load_host(&fallback).unwrap_or_else(|_| Host::detected(HostConfig::default_detected()))
-        }
-    }
-}
-
-/// Bytes free for an unprivileged user on the volume that holds (or would hold) `path`.
 fn free_bytes(path: &Path) -> Option<u64> {
     let existing = path.ancestors().find(|ancestor| ancestor.exists())?;
     let stat = statvfs(existing).ok()?;
     Some(stat.f_bavail.saturating_mul(stat.f_frsize))
 }
 
-fn check_disk(report: &mut Report, host: &HostConfig) {
-    let Some(free) = free_bytes(&host.state_dir) else {
+fn check_disk(report: &mut Report, cache_dir: &Path) {
+    let Some(free) = free_bytes(cache_dir) else {
         report.add(
             "disk",
             Status::Warn,
-            format!("cannot read the free space of {}", host.state_dir.display()),
+            format!("cannot read the free space of {}", cache_dir.display()),
         );
         return;
     };
@@ -177,38 +141,8 @@ fn check_disk(report: &mut Report, host: &HostConfig) {
     report.add(
         "disk",
         status,
-        format!("{} free for {}", ByteSize(free), host.state_dir.display()),
+        format!("{} free for {}", ByteSize(free), cache_dir.display()),
     );
-}
-
-fn check_daemon(report: &mut Report, host: &HostConfig) {
-    let client = Client::new(&host.state_dir);
-    match client.daemon_status() {
-        Ok(status) => report.add(
-            "daemon",
-            Status::Ok,
-            format!(
-                "running (cachette {}), {} job(s) known",
-                status.version,
-                status.jobs.len()
-            ),
-        ),
-        Err(ExecError::DaemonUnavailable(_)) if !client.layout().daemon_socket().exists() => {
-            report.add(
-                "daemon",
-                Status::Ok,
-                "not running: `cachette exec` starts it on demand",
-            );
-        }
-        Err(error) => report.add(
-            "daemon",
-            Status::Warn,
-            format!(
-                "socket {} does not answer ({error}); the next `exec` replaces it",
-                client.layout().daemon_socket().display()
-            ),
-        ),
-    }
 }
 
 fn check_server(report: &mut Report, server: Option<&str>) {
@@ -291,7 +225,6 @@ fn check_anti_patterns(report: &mut Report, cwd: &Path) {
     }
 }
 
-/// `file: key=value` for every property whose value is an absolute path.
 fn gradle_absolute_paths(root: &Path) -> Vec<String> {
     let files: [PathBuf; 2] = [
         root.join("gradle.properties"),

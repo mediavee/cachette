@@ -1,17 +1,15 @@
 //! The autonomous local action cache: files only, no database.
 //!
 //! ```text
-//! <state_dir>/actions/<key_hex>/{verdict.json, manifest.json, outputs.tar.zst}
-//! <state_dir>/history.json      durations per task, for shortest-job-first and ETA
-//! <state_dir>/flakes.json       actions that produced two different verdicts
-//! <state_dir>/recent/<task>.json  last manifests per task, for `cachette diagnose`
+//! <cache_dir>/actions/<key_hex>/{verdict.json, manifest.json, outputs.tar.zst}
+//! <cache_dir>/flakes.json          actions that produced two different verdicts
+//! <cache_dir>/recent/<task>.json   last manifests per task, for `cachette diagnose`
 //! ```
 //!
-//! `<state_dir>/actions/.cache.lock` is a kernel `flock`: every mutation (store, eviction, flake
-//! mark, history) holds it exclusively and every lookup holds it shared, so concurrent
-//! guardians never see an entry half written or half evicted.
+//! `<cache_dir>/actions/.cache.lock` is a kernel `flock`: every mutation (store, eviction, flake
+//! mark, recent manifest) holds it exclusively and every lookup holds it shared, so concurrent
+//! processes never see an entry half written or half evicted.
 
-use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -23,14 +21,13 @@ use cachette_core::protocol::FlakeEvent;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::error::ExecError;
+use crate::error::ActionError;
 use crate::fsutil::{
     FileLock, now_epoch_ms, read_json, read_json_opt, remove_any, write_json_atomic,
     write_json_durable,
 };
-use crate::layout::StateLayout;
+use crate::layout::CacheLayout;
 
-const HISTORY_PER_TASK: usize = 16;
 const RECENT_PER_TASK: usize = 8;
 const MAX_FLAKES: usize = 1_000;
 
@@ -70,7 +67,7 @@ pub struct NewEntry<'a> {
 /// The local cache of one state directory.
 #[derive(Debug, Clone)]
 pub struct LocalCache {
-    layout: StateLayout,
+    layout: CacheLayout,
     max_bytes: u64,
 }
 
@@ -88,9 +85,9 @@ fn scrub(manifest: &ActionManifest) -> ActionManifest {
 
 impl LocalCache {
     /// Opens the cache, creating its directories.
-    pub fn open(layout: &StateLayout, max_bytes: u64) -> Result<Self, ExecError> {
+    pub fn open(layout: &CacheLayout, max_bytes: u64) -> Result<Self, ActionError> {
         for dir in [layout.actions_dir(), layout.root().join("recent")] {
-            fs::create_dir_all(&dir).map_err(ExecError::io(&dir))?;
+            fs::create_dir_all(&dir).map_err(ActionError::io(&dir))?;
         }
         Ok(Self {
             layout: layout.clone(),
@@ -102,11 +99,11 @@ impl LocalCache {
         self.layout.actions_dir().join(".cache.lock")
     }
 
-    fn lock(&self) -> Result<FileLock, ExecError> {
+    fn lock(&self) -> Result<FileLock, ActionError> {
         FileLock::acquire(&self.lock_path())
     }
 
-    fn lock_shared(&self) -> Result<FileLock, ExecError> {
+    fn lock_shared(&self) -> Result<FileLock, ActionError> {
         FileLock::acquire_shared(&self.lock_path())
     }
 
@@ -117,7 +114,7 @@ impl LocalCache {
 
     /// Looks an action up and marks it recently used. Flaky entries are returned too: the
     /// caller decides whether to trust them.
-    pub fn lookup(&self, key: &ContentHash) -> Result<Option<CacheEntry>, ExecError> {
+    pub fn lookup(&self, key: &ContentHash) -> Result<Option<CacheEntry>, ActionError> {
         let _guard = self.lock_shared()?;
         let dir = self.entry_dir(key);
         let Some(verdict) = read_json_opt::<ActionVerdict>(&dir.join("verdict.json"))? else {
@@ -145,29 +142,29 @@ impl LocalCache {
 
     /// Stores an action, replacing any previous entry for the key, then evicts the least
     /// recently used entries until the cache fits its size cap.
-    pub fn put(&self, entry: &NewEntry<'_>) -> Result<(), ExecError> {
+    pub fn put(&self, entry: &NewEntry<'_>) -> Result<(), ActionError> {
         let _guard = self.lock()?;
         let key = entry.verdict.action_key;
         let staging = self
             .layout
             .actions_dir()
             .join(format!(".tmp-{}", Uuid::now_v7().simple()));
-        fs::create_dir_all(&staging).map_err(ExecError::io(&staging))?;
+        fs::create_dir_all(&staging).map_err(ActionError::io(&staging))?;
         let stored = (|| {
             write_json_durable(&staging.join("verdict.json"), entry.verdict)?;
             write_json_durable(&staging.join("manifest.json"), &scrub(entry.manifest))?;
             if let Some(archive) = entry.outputs {
                 let dest = staging.join("outputs.tar.zst");
                 if fs::rename(archive, &dest).is_err() {
-                    fs::copy(archive, &dest).map_err(ExecError::io(&dest))?;
+                    fs::copy(archive, &dest).map_err(ActionError::io(&dest))?;
                 }
             }
             let final_dir = self.entry_dir(&key);
             if fs::symlink_metadata(&final_dir).is_ok_and(|meta| meta.is_dir()) {
                 replace_entry_files(&staging, &final_dir)
             } else {
-                remove_any(&final_dir).map_err(ExecError::io(&final_dir))?;
-                fs::rename(&staging, &final_dir).map_err(ExecError::io(&final_dir))
+                remove_any(&final_dir).map_err(ActionError::io(&final_dir))?;
+                fs::rename(&staging, &final_dir).map_err(ActionError::io(&final_dir))
             }
         })();
         if stored.is_err() {
@@ -178,11 +175,11 @@ impl LocalCache {
         self.evict_locked(&key)
     }
 
-    fn evict_locked(&self, keep: &ContentHash) -> Result<(), ExecError> {
+    fn evict_locked(&self, keep: &ContentHash) -> Result<(), ActionError> {
         let actions = self.layout.actions_dir();
         let mut entries: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
         for item in fs::read_dir(&actions)
-            .map_err(ExecError::io(&actions))?
+            .map_err(ActionError::io(&actions))?
             .flatten()
         {
             let path = item.path();
@@ -204,17 +201,17 @@ impl LocalCache {
             if path == keep_dir {
                 continue;
             }
-            remove_any(&path).map_err(ExecError::io(&path))?;
+            remove_any(&path).map_err(ActionError::io(&path))?;
             total = total.saturating_sub(size);
         }
         Ok(())
     }
 
     /// Drops an entry, for instance one whose archive was rejected.
-    pub fn remove(&self, key: &ContentHash) -> Result<(), ExecError> {
+    pub fn remove(&self, key: &ContentHash) -> Result<(), ActionError> {
         let _guard = self.lock()?;
         let dir = self.entry_dir(key);
-        remove_any(&dir).map_err(ExecError::io(&dir))
+        remove_any(&dir).map_err(ActionError::io(&dir))
     }
 
     /// Total size of the cached actions, in bytes.
@@ -223,7 +220,7 @@ impl LocalCache {
     }
 
     /// Marks an entry flaky so it is no longer served, and records the divergence.
-    pub fn mark_flaky(&self, event: &FlakeEvent) -> Result<(), ExecError> {
+    pub fn mark_flaky(&self, event: &FlakeEvent) -> Result<(), ActionError> {
         let _guard = self.lock()?;
         let verdict_path = self.entry_dir(&event.action_key).join("verdict.json");
         if let Some(mut verdict) = read_json_opt::<ActionVerdict>(&verdict_path)? {
@@ -239,45 +236,15 @@ impl LocalCache {
     }
 
     /// Every flake observed on this host, oldest first.
-    pub fn flakes(&self) -> Result<Vec<FlakeEvent>, ExecError> {
+    pub fn flakes(&self) -> Result<Vec<FlakeEvent>, ActionError> {
         Ok(read_json_opt(&self.layout.root().join("flakes.json"))?.unwrap_or_default())
-    }
-
-    /// Remembers how long a task took, for scheduling and ETA.
-    pub fn record_duration(&self, task: &str, duration_ms: u64) -> Result<(), ExecError> {
-        let _guard = self.lock()?;
-        let path = self.layout.root().join("history.json");
-        let mut history: BTreeMap<String, Vec<u64>> = read_json_opt(&path)?.unwrap_or_default();
-        let runs = history.entry(task.to_owned()).or_default();
-        runs.push(duration_ms);
-        let excess = runs.len().saturating_sub(HISTORY_PER_TASK);
-        runs.drain(..excess);
-        write_json_atomic(&path, &history)
-    }
-
-    /// The median duration of every task that has run, in milliseconds.
-    pub fn median_durations(&self) -> BTreeMap<String, u64> {
-        let history: BTreeMap<String, Vec<u64>> =
-            read_json_opt(&self.layout.root().join("history.json"))
-                .ok()
-                .flatten()
-                .unwrap_or_default();
-        history
-            .into_iter()
-            .filter_map(|(task, mut runs)| {
-                runs.sort_unstable();
-                runs.get(runs.len() / 2)
-                    .copied()
-                    .map(|median| (task, median))
-            })
-            .collect()
     }
 
     fn record_recent_locked(
         &self,
         manifest: &ActionManifest,
         key: ContentHash,
-    ) -> Result<(), ExecError> {
+    ) -> Result<(), ActionError> {
         let path = self.recent_path(&manifest.task_name);
         let mut recent: Vec<RecentAction> = read_json_opt(&path)?.unwrap_or_default();
         recent.retain(|r| r.key != key);
@@ -296,7 +263,7 @@ impl LocalCache {
         &self,
         manifest: &ActionManifest,
         key: ContentHash,
-    ) -> Result<(), ExecError> {
+    ) -> Result<(), ActionError> {
         let _guard = self.lock()?;
         self.record_recent_locked(manifest, key)
     }
@@ -319,13 +286,13 @@ impl LocalCache {
     }
 
     /// The last actions of a task, oldest first.
-    pub fn recent_actions(&self, task: &str) -> Result<Vec<RecentAction>, ExecError> {
+    pub fn recent_actions(&self, task: &str) -> Result<Vec<RecentAction>, ActionError> {
         Ok(read_json_opt(&self.recent_path(task))?.unwrap_or_default())
     }
 
     /// Compares the two most recent actions of a task: the first thing that differs explains
     /// a cache miss. `None` when fewer than two actions are known.
-    pub fn diagnose_latest(&self, task: &str) -> Result<Option<Vec<ManifestDiff>>, ExecError> {
+    pub fn diagnose_latest(&self, task: &str) -> Result<Option<Vec<ManifestDiff>>, ActionError> {
         let recent = self.recent_actions(task)?;
         let [.., previous, latest] = recent.as_slice() else {
             return Ok(None);
@@ -334,7 +301,7 @@ impl LocalCache {
     }
 
     /// Reads a verdict without touching its recency.
-    pub fn peek_verdict(&self, key: &ContentHash) -> Result<ActionVerdict, ExecError> {
+    pub fn peek_verdict(&self, key: &ContentHash) -> Result<ActionVerdict, ActionError> {
         read_json(&self.entry_dir(key).join("verdict.json"))
     }
 }
@@ -345,18 +312,18 @@ impl LocalCache {
 /// looked the archive up just before would find it gone. A file renamed over another never
 /// leaves its path empty, and a reader that already opened the old one keeps reading it. The
 /// verdict goes last: it is what makes the entry visible to a lookup.
-fn replace_entry_files(staging: &Path, final_dir: &Path) -> Result<(), ExecError> {
+fn replace_entry_files(staging: &Path, final_dir: &Path) -> Result<(), ActionError> {
     let outputs = final_dir.join("outputs.tar.zst");
     if staging.join("outputs.tar.zst").exists() {
-        fs::rename(staging.join("outputs.tar.zst"), &outputs).map_err(ExecError::io(&outputs))?;
+        fs::rename(staging.join("outputs.tar.zst"), &outputs).map_err(ActionError::io(&outputs))?;
     } else {
-        remove_any(&outputs).map_err(ExecError::io(&outputs))?;
+        remove_any(&outputs).map_err(ActionError::io(&outputs))?;
     }
     for name in ["manifest.json", "verdict.json"] {
         let dest = final_dir.join(name);
-        fs::rename(staging.join(name), &dest).map_err(ExecError::io(&dest))?;
+        fs::rename(staging.join(name), &dest).map_err(ActionError::io(&dest))?;
     }
-    remove_any(staging).map_err(ExecError::io(staging))
+    remove_any(staging).map_err(ActionError::io(staging))
 }
 
 fn dir_size(path: &Path) -> u64 {
@@ -376,7 +343,7 @@ fn dir_size(path: &Path) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use cachette_core::action::{ACTION_SCHEMA_VERSION, PlatformFingerprint};
     use cachette_core::config::TaskMode;
@@ -436,7 +403,7 @@ mod tests {
     #[test]
     fn stores_scrubs_secrets_and_evicts_least_recently_used() {
         let dir = tempfile::tempdir().unwrap();
-        let layout = StateLayout::new(dir.path());
+        let layout = CacheLayout::new(dir.path());
         let cache = LocalCache::open(&layout, 25_000).unwrap();
         let (a, b) = (
             put(&cache, "alpha-secret", 10_000),
@@ -462,7 +429,7 @@ mod tests {
         use std::os::unix::fs::MetadataExt;
 
         let dir = tempfile::tempdir().unwrap();
-        let cache = LocalCache::open(&StateLayout::new(dir.path()), u64::MAX).unwrap();
+        let cache = LocalCache::open(&CacheLayout::new(dir.path()), u64::MAX).unwrap();
         let key = put(&cache, "same-key", 100);
         let entry_dir = cache.entry_dir(&key);
         let before = fs::metadata(&entry_dir).unwrap().ino();
@@ -483,7 +450,7 @@ mod tests {
     #[test]
     fn a_looked_up_archive_never_vanishes_while_the_entry_is_rewritten() {
         let dir = tempfile::tempdir().unwrap();
-        let cache = LocalCache::open(&StateLayout::new(dir.path()), u64::MAX).unwrap();
+        let cache = LocalCache::open(&CacheLayout::new(dir.path()), u64::MAX).unwrap();
         let key = put(&cache, "same-key", 20_000);
         let done = std::sync::atomic::AtomicBool::new(false);
         std::thread::scope(|scope| {
@@ -508,13 +475,9 @@ mod tests {
     }
 
     #[test]
-    fn history_flakes_and_diagnose() {
+    fn flakes_and_diagnose() {
         let dir = tempfile::tempdir().unwrap();
-        let cache = LocalCache::open(&StateLayout::new(dir.path()), u64::MAX).unwrap();
-        for ms in [30, 10, 20] {
-            cache.record_duration("build", ms).unwrap();
-        }
-        assert_eq!(cache.median_durations()["build"], 20);
+        let cache = LocalCache::open(&CacheLayout::new(dir.path()), u64::MAX).unwrap();
 
         let key = put(&cache, "one-secret", 1);
         cache
