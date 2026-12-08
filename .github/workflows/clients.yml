@@ -44,6 +44,9 @@ jobs:
           fi
       - run: rustup toolchain install stable --profile minimal
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: false
       - run: cargo build --release --locked --bin cachette
       - name: Run real-client verification (Turbo v8, Bazel HTTP, sccache, Gradle)
         run: bash scripts/test-clients.sh all target/release/cachette
