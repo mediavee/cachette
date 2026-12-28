@@ -1,0 +1,28 @@
+name: Detect documentation changes
+
+on:
+  workflow_call:
+    outputs:
+      docs:
+        value: ${{ jobs.changes.outputs.docs }}
+
+permissions:
+  contents: read
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      docs: ${{ steps.diff.outputs.docs }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - id: diff
+        # The merge commit's first parent is the base. On any diff error run the full suite.
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ] &&
+            git diff --quiet --no-renames HEAD^1 HEAD -- . ':(exclude,glob)README.md' ':(exclude,glob)docs/*.md'; then
+            echo "docs=true" >> "$GITHUB_OUTPUT"
+          fi
