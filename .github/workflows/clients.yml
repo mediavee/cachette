@@ -11,14 +11,19 @@ permissions:
   contents: read
 
 concurrency:
-  group: clients-${{ github.ref }}
-  cancel-in-progress: true
+  group: clients-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  changes:
+    uses: ./.github/workflows/changes.yml
+
   clients:
+    needs: changes
+    if: needs.changes.outputs.docs != 'true'
     name: real clients (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
@@ -40,7 +45,12 @@ jobs:
           if [ "${{ runner.os }}" = "macOS" ]; then
             brew install sccache
           else
-            cargo install sccache --locked
+            name=sccache-v0.23.0-x86_64-unknown-linux-musl
+            cd "$RUNNER_TEMP"
+            curl -fsSL "https://github.com/mozilla/sccache/releases/download/v0.23.0/$name.tar.gz" -o sccache.tar.gz
+            echo "14a7dbbc66390341a5107c442d01e2c79b384d9730eaa5e480c7fbb75133fecb  sccache.tar.gz" | sha256sum -c -
+            tar xzf sccache.tar.gz "$name/sccache"
+            echo "$RUNNER_TEMP/$name" >> "$GITHUB_PATH"
           fi
       - run: rustup toolchain install stable --profile minimal
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
